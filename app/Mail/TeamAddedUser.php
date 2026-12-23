@@ -2,6 +2,7 @@
 
 namespace App\Mail;
 
+use App\Mail\Concerns\RendersPlainText;
 use Illuminate\Bus\Queueable;
 use Illuminate\Mail\Mailable;
 use Illuminate\Mail\Mailables\Content;
@@ -10,7 +11,7 @@ use Illuminate\Queue\SerializesModels;
 
 class TeamAddedUser extends Mailable
 {
-    use Queueable, SerializesModels;
+    use Queueable, RendersPlainText, SerializesModels;
 
     public function __construct(
         public string $teamName,
@@ -28,6 +29,9 @@ class TeamAddedUser extends Mailable
     {
         return new Content(
             markdown: 'mail.team-added-user',
+            // The team name is chosen by users, so it goes into the template
+            // as inert text (see plainText()).
+            with: ['teamNameText' => $this->plainText($this->teamName)],
         );
     }
 }

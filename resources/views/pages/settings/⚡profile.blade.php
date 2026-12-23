@@ -1,18 +1,31 @@
 <?php
 
+use App\Concerns\PasswordValidationRules;
 use App\Concerns\ProfileValidationRules;
+use App\Models\AuditLog;
 use Illuminate\Contracts\Auth\MustVerifyEmail;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Facades\Session;
+use Illuminate\Validation\ValidationException;
 use Livewire\Attributes\Computed;
+use Livewire\Attributes\Locked;
 use Livewire\Attributes\Title;
 use Livewire\Component;
 
 new #[Title('Profile settings')] class extends Component {
-    use ProfileValidationRules;
+    use PasswordValidationRules, ProfileValidationRules;
 
     public string $name = '';
     public string $email = '';
+
+    /** Required only when the email address is being changed. */
+    public string $current_password = '';
+
+    /** The address on the account, so the page knows when it is being changed. */
+    #[Locked]
+    public string $saved_email = '';
 
     /**
      * Mount the component.
@@ -21,24 +34,62 @@ new #[Title('Profile settings')] class extends Component {
     {
         $this->name = Auth::user()->name;
         $this->email = Auth::user()->email;
+        $this->saved_email = Auth::user()->email;
     }
 
     /**
      * Update the profile information for the currently authenticated user.
+     *
+     * Changing the email address needs the current password: the address is
+     * where password resets go, so a borrowed session must not be able to
+     * move the account to another inbox.
      */
     public function updateProfileInformation(): void
     {
         $user = Auth::user();
+        $rules = $this->profileRules($user->id);
+        $changingEmail = $this->email !== $user->email;
 
-        $validated = $this->validate($this->profileRules($user->id));
+        if ($changingEmail) {
+            $rules['current_password'] = $this->currentPasswordRules();
+            $throttleKey = 'email-change:'.$user->id;
 
-        $user->fill($validated);
+            if (RateLimiter::tooManyAttempts($throttleKey, 5)) {
+                $this->reset('current_password');
+
+                throw ValidationException::withMessages([
+                    'current_password' => __('Too many attempts. Please wait a minute and try again.'),
+                ]);
+            }
+        }
+
+        try {
+            $validated = $this->validate($rules);
+        } catch (ValidationException $e) {
+            if ($changingEmail && $e->validator->errors()->has('current_password')) {
+                RateLimiter::hit($throttleKey, 60);
+            }
+
+            $this->reset('current_password');
+
+            throw $e;
+        }
+
+        $user->fill(Arr::only($validated, ['name', 'email']));
 
         if ($user->isDirty('email')) {
             $user->email_verified_at = null;
         }
 
         $user->save();
+
+        if ($changingEmail) {
+            RateLimiter::clear($throttleKey);
+            AuditLog::record('auth.email_changed', details: ['old_email' => $this->saved_email, 'new_email' => $user->email]);
+        }
+
+        $this->reset('current_password');
+        $this->saved_email = $user->email;
 
         $this->dispatch('profile-updated', name: $user->name);
     }
@@ -105,6 +156,17 @@ new #[Title('Profile settings')] class extends Component {
                         @endif
                     </div>
                 @endif
+            </div>
+
+            <div x-data x-show="$wire.email !== $wire.saved_email" x-cloak>
+                <flux:input
+                    wire:model="current_password"
+                    :label="__('Current password')"
+                    :description="__('Enter your password to change your email address.')"
+                    type="password"
+                    autocomplete="current-password"
+                    viewable
+                />
             </div>
 
             <div class="flex items-center gap-4">

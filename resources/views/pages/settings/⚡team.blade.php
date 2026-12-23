@@ -10,6 +10,7 @@ use App\Models\User;
 use App\Models\ZerotierNetwork;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Mail;
+use Illuminate\Support\Facades\RateLimiter;
 use Livewire\Attributes\Computed;
 use Livewire\Attributes\Locked;
 use Livewire\Attributes\Title;
@@ -123,10 +124,29 @@ new #[Title('Team Settings')] class extends Component
         AuditLog::record('team.settings_viewed', 'team', $this->current_team->id);
     }
 
+    /**
+     * Re-check access on every later request: mount() only runs when the page
+     * first loads, and a page left open must stop showing the team's members
+     * and invitations once the user is removed from it.
+     */
+    public function hydrate(): void
+    {
+        $user = auth()->user();
+
+        abort_unless(
+            $user->isAdmin()
+                || ($user->belongsToTeam($this->current_team->id) && $user->meetsTwoFactorRequirementOf($this->current_team)),
+            403,
+        );
+    }
+
     #[Computed]
     public function teamMembers()
     {
+        // whereHas: a membership whose account no longer exists is skipped
+        // rather than breaking the page.
         return TeamUser::where('team_id', $this->current_team->id)
+            ->whereHas('user')
             ->with('user')
             ->paginate(15);
     }
@@ -284,15 +304,32 @@ new #[Title('Team Settings')] class extends Component
             return;
         }
 
-        // Check if email belongs to existing user
-        if ($invited = User::where('email', $this->invite_team_email)->first()) {
-            // Check not already a member
-            if (TeamUser::where('team_id', $this->current_team->id)->where('user_id', $invited->id)->exists()) {
-                Flux::toast(variant: 'warning', heading: 'Already a Member', text: 'This user is already a member of this team.');
+        $invited = User::where('email', $this->invite_team_email)->first();
 
-                return;
-            }
+        if ($invited && TeamUser::where('team_id', $this->current_team->id)->where('user_id', $invited->id)->exists()) {
+            Flux::toast(variant: 'warning', heading: 'Already a Member', text: 'This user is already a member of this team.');
 
+            return;
+        }
+
+        // Both paths below send mail to an address the user chose, so cap how
+        // many one account can send: without it this form is a way to send
+        // bulk mail from this domain.
+        $limit = (int) config('wiretier.invites_per_hour');
+        $throttleKey = 'team-invite:'.auth()->id();
+
+        if ($limit > 0 && RateLimiter::tooManyAttempts($throttleKey, $limit)) {
+            Flux::toast(variant: 'danger', heading: 'Too Many Invitations', text: "You can send up to {$limit} invitations an hour. Please try again later.");
+
+            return;
+        }
+
+        RateLimiter::hit($throttleKey, 3600);
+
+        // Only an account whose address is verified is added straight away.
+        // An unverified account may belong to anyone who typed that address,
+        // so it gets a pending invitation that is accepted on verification.
+        if ($invited?->hasVerifiedEmail()) {
             $teamUser = new TeamUser;
             $teamUser->user_id = $invited->id;
             $teamUser->team_id = $this->current_team->id;
@@ -333,7 +370,7 @@ new #[Title('Team Settings')] class extends Component
         Mail::to($this->invite_team_email)->queue(new TeamInviteUser($this->current_team->name, config('wiretier.roles')[$this->invite_team_role]));
         AuditLog::record('team.member_invited', 'team', $this->current_team->id, ['email' => $this->invite_team_email, 'role' => $this->invite_team_role]);
 
-        Flux::toast(variant: 'success', heading: 'Invitation Sent', text: 'An invitation email has been sent.');
+        Flux::toast(variant: 'success', heading: 'Invitation Sent', text: 'An invitation email has been sent. They join the team once they verify that address.');
         $this->invite_team_email = '';
     }
 

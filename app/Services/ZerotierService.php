@@ -71,10 +71,14 @@ class ZerotierService
             RateLimiter::hit($key, 60);
         }
 
+        // Redirects are never followed: the controller API doesn't issue
+        // them, and following one would send the auth token to whatever host
+        // the response named.
         return Http::withHeaders([
             'X-ZT1-Auth' => $this->token,
         ])->baseUrl($this->baseUrl)
             ->timeout(10)
+            ->withoutRedirecting()
             ->acceptJson();
     }
 

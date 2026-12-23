@@ -5,6 +5,7 @@ use App\Models\TeamUser;
 use App\Models\User;
 use Database\Seeders\SecurityTestSeeder;
 use Illuminate\Support\Facades\File;
+use Illuminate\Support\Facades\Hash;
 
 beforeEach(function () {
     $this->seed(SecurityTestSeeder::class);
@@ -175,4 +176,53 @@ test('team switch does not use redirect back', function () {
     } catch (Throwable $e) {
         $this->markTestSkipped('SECURITY EXPOSURE: redirect()->back() follows Referer header — potential open redirect');
     }
+});
+
+// ─── Sessions follow the password ────────────────────────────────
+
+test('a session is signed out once the password is changed elsewhere', function () {
+    $user = User::factory()->create();
+
+    $this->post(route('login.store'), ['email' => $user->email, 'password' => 'password']);
+    $this->get(route('dashboard'))->assertOk();
+
+    // The password is reset from another device.
+    User::find($user->id)->forceFill(['password' => 'a-brand-new-password'])->save();
+    app('auth')->forgetGuards();
+
+    $this->get(route('dashboard'))->assertRedirect(route('login'));
+    $this->assertGuest();
+});
+
+test('the session that changes the password stays signed in', function () {
+    $user = User::factory()->create();
+
+    $this->post(route('login.store'), ['email' => $user->email, 'password' => 'password']);
+
+    // Livewire's test helper skips middleware, so send the real update
+    // request: load the page, then post its snapshot back with the change.
+    $html = $this->withSession(['auth.password_confirmed_at' => time()])
+        ->get(route('security.edit'))->assertOk()->getContent();
+
+    preg_match_all('/wire:snapshot="([^"]+)"/', $html, $matches);
+    $snapshot = collect($matches[1])
+        ->map(fn ($encoded) => html_entity_decode($encoded, ENT_QUOTES))
+        ->first(fn ($json) => json_decode($json, true)['memo']['name'] === 'pages::settings.security');
+
+    $this->postJson('/livewire/update', ['components' => [[
+        'snapshot' => $snapshot,
+        'updates' => [
+            'current_password' => 'password',
+            'password' => 'a-brand-new-password',
+            'password_confirmation' => 'a-brand-new-password',
+        ],
+        'calls' => [['path' => '', 'method' => 'updatePassword', 'params' => []]],
+    ]]], ['X-Livewire' => 'true'])->assertOk();
+
+    expect(Hash::check('a-brand-new-password', $user->fresh()->password))->toBeTrue();
+
+    app('auth')->forgetGuards();
+
+    $this->get(route('dashboard'))->assertOk();
+    $this->assertAuthenticatedAs($user->fresh());
 });

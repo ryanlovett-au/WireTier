@@ -3,10 +3,12 @@
 namespace App\Providers;
 
 use App\Models\AuditLog;
+use App\Models\User;
 use Carbon\CarbonImmutable;
 use Illuminate\Auth\Events\Login;
 use Illuminate\Auth\Events\Logout;
 use Illuminate\Auth\Events\Registered;
+use Illuminate\Auth\Events\Verified;
 use Illuminate\Support\Facades\Date;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
@@ -32,6 +34,14 @@ class AppServiceProvider extends ServiceProvider
     {
         $this->configureDefaults();
         $this->registerAuditListeners();
+
+        // Team invitations are accepted when the invited address is verified,
+        // never at registration (see User::acceptPendingInvitations()).
+        Event::listen(Verified::class, function (Verified $event) {
+            if ($event->user instanceof User) {
+                $event->user->acceptPendingInvitations();
+            }
+        });
 
         Livewire::setUpdateRoute(function ($handle) {
             // throttle:300,1 (per user) caps flooding of heavy actions while

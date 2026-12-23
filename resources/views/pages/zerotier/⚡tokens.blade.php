@@ -23,16 +23,26 @@ new #[Title('ZeroTier Controllers')] class extends Component
 
     public string $edit_host = '';
 
+    /** A replacement API token; required when the host changes, otherwise optional. */
+    public string $edit_token = '';
+
     public string $delete_id = '';
 
     public string $delete_name = '';
 
-    public function mount()
+    /**
+     * Checked on every request, not only when the page first loads, so a page
+     * left open stops working once the user is no longer a system admin.
+     */
+    public function boot(): void
     {
         if (! auth()->user()->isAdmin()) {
             abort(403);
         }
+    }
 
+    public function mount()
+    {
         $this->loadTokens();
     }
 
@@ -50,7 +60,7 @@ new #[Title('ZeroTier Controllers')] class extends Component
         $this->validate([
             'new_name' => 'required|string|max:255',
             'new_token' => 'required|string',
-            'new_host' => 'required|url',
+            'new_host' => 'required|url:http,https',
         ]);
 
         $token = new ZerotierToken;
@@ -126,6 +136,8 @@ new #[Title('ZeroTier Controllers')] class extends Component
         $this->edit_id = $token->id;
         $this->edit_name = $token->name;
         $this->edit_host = $token->host;
+        $this->edit_token = '';
+        $this->resetValidation();
         Flux::modal('editTokenModal')->show();
     }
 
@@ -135,18 +147,52 @@ new #[Title('ZeroTier Controllers')] class extends Component
             return;
         }
 
+        $token = ZerotierToken::find($this->edit_id);
+
+        if (! $token) {
+            Flux::modal('editTokenModal')->close();
+            Flux::toast(variant: 'danger', heading: 'Error', text: 'That connection no longer exists.');
+
+            return;
+        }
+
+        // The saved token is only ever sent to the host it was entered for.
+        // Pointing a connection at a different host therefore needs the token
+        // typed in again; otherwise anyone able to edit the host could have
+        // the stored (write-only) token delivered to a server of their own.
+        $hostChanged = rtrim($this->edit_host, '/') !== rtrim((string) $token->host, '/');
+
         $this->validate([
             'edit_name' => 'required|string|max:255',
-            'edit_host' => 'required|url',
+            'edit_host' => 'required|url:http,https',
+            'edit_token' => [$hostChanged ? 'required' : 'nullable', 'string'],
+        ], [
+            'edit_token.required' => 'Enter the API token for the new host. The saved token is only used with the host it was entered for.',
+        ], [
+            'edit_name' => 'name',
+            'edit_host' => 'host',
+            'edit_token' => 'API token',
         ]);
 
-        ZerotierToken::where('id', $this->edit_id)->update([
+        $tokenReplaced = $this->edit_token !== '';
+
+        $token->name = $this->edit_name;
+        $token->host = $this->edit_host;
+
+        if ($tokenReplaced) {
+            $token->token = $this->edit_token;
+        }
+
+        $token->save();
+
+        AuditLog::record('token.updated', 'token', $token->id, [
             'name' => $this->edit_name,
             'host' => $this->edit_host,
+            'host_changed' => $hostChanged,
+            'token_replaced' => $tokenReplaced,
         ]);
 
-        AuditLog::record('token.updated', 'token', $this->edit_id, ['name' => $this->edit_name, 'host' => $this->edit_host]);
-
+        $this->edit_token = '';
         Flux::modal('editTokenModal')->close();
         Flux::toast(variant: 'success', heading: 'Updated', text: 'Token settings updated.');
         $this->loadTokens();
@@ -252,6 +298,7 @@ new #[Title('ZeroTier Controllers')] class extends Component
             <flux:heading size="lg" class="mb-4">Edit Connection</flux:heading>
             <flux:input wire:model="edit_name" label="Name" class="mb-4" />
             <flux:input wire:model="edit_host" label="Host" class="mb-4" />
+            <flux:input wire:model="edit_token" label="API Token" type="password" autocomplete="off" description="Leave blank to keep the saved token. Required when the host changes." class="mb-4" />
             <div class="flex justify-end space-x-2">
                 <flux:modal.close><flux:button variant="filled">Cancel</flux:button></flux:modal.close>
                 <flux:button variant="primary" wire:click="updateToken()">Save</flux:button>

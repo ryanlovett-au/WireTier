@@ -176,6 +176,7 @@ Key `.env` options:
 | `ADMIN_TEAM_UUID` | UUID of the team with system-wide admin privileges |
 | `MAIL_MAILER` | Mailer for invitations and notifications (e.g. `smtp`, `log`) |
 | `WIRETIER_CSP` | Content-Security-Policy mode: `enforce` (default), `report-only` or `off` |
+| `WIRETIER_INVITES_PER_HOUR` | Team invitations one account may send per hour (default `30`, `0` to disable) |
 
 Additional configuration (team roles, permissions, grace periods) is in `config/wiretier.php`.
 

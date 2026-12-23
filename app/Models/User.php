@@ -29,6 +29,25 @@ class User extends Authenticatable implements MustVerifyEmail
         static::creating(function ($model) {
             $model->id = Str::uuid7();
         });
+
+        // Memberships have no foreign key to users, so they go with the
+        // account: one left pointing at nobody breaks the team's settings
+        // page for everyone else. Each team's audit log records the exit.
+        static::deleted(function (User $user) {
+            foreach (TeamUser::where('user_id', $user->id)->get() as $membership) {
+                AuditLog::create([
+                    'user_id' => $user->id,
+                    'team_id' => $membership->team_id,
+                    'action' => 'team.member_left',
+                    'resource_type' => 'team',
+                    'resource_id' => $membership->team_id,
+                    'details' => ['reason' => 'account_deleted', 'name' => $user->name, 'email' => $user->email, 'role' => $membership->role],
+                    'ip_address' => request()->ip(),
+                ]);
+
+                $membership->delete();
+            }
+        });
     }
 
     protected function casts(): array
@@ -128,6 +147,55 @@ class User extends Authenticatable implements MustVerifyEmail
         }
 
         return [null, null];
+    }
+
+    /**
+     * Turn the pending invitations for this user's email address into team
+     * memberships, and return how many were accepted.
+     *
+     * Only once the address is verified. An invitation is addressed to an
+     * email, so accepting one for an unverified address would hand the
+     * membership to whoever typed that address first, not to its owner.
+     */
+    public function acceptPendingInvitations(): int
+    {
+        if (! $this->hasVerifiedEmail()) {
+            return 0;
+        }
+
+        $accepted = 0;
+
+        foreach (TeamInvitation::where('email', $this->email)->get() as $invitation) {
+            $usable = ! $invitation->expired
+                && Team::whereKey($invitation->team_id)->exists()
+                && ! ($invitation->team_id === config('wiretier.admin_team') && $invitation->role !== 'admin')
+                && ! $this->belongsToTeam($invitation->team_id);
+
+            if ($usable) {
+                $teamUser = new TeamUser;
+                $teamUser->user_id = $this->id;
+                $teamUser->team_id = $invitation->team_id;
+                $teamUser->role = $invitation->role;
+                $teamUser->expires = $invitation->expires;
+                $teamUser->save();
+
+                if (is_null($this->current_team) || ! $this->belongsToTeam($this->current_team)) {
+                    $this->current_team = $invitation->team_id;
+                    $this->save();
+                }
+
+                AuditLog::record('team.invitation_accepted', 'team', $invitation->team_id, [
+                    'email' => $this->email,
+                    'role' => $invitation->role,
+                ], teamId: $invitation->team_id);
+
+                $accepted++;
+            }
+
+            $invitation->delete();
+        }
+
+        return $accepted;
     }
 
     public function teams(): HasMany

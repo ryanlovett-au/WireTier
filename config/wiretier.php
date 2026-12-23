@@ -96,6 +96,19 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | Invitation Limit
+    |--------------------------------------------------------------------------
+    |
+    | How many team invitations (including existing users added directly) one
+    | account may send per hour. Each one emails an address the sender chose,
+    | so this stops the invite form being used to send bulk mail from your
+    | domain. Set to 0 to disable.
+    |
+    */
+    'invites_per_hour' => (int) env('WIRETIER_INVITES_PER_HOUR', 30),
+
+    /*
+    |--------------------------------------------------------------------------
     | Last Team Member Grace Period
     |--------------------------------------------------------------------------
     |

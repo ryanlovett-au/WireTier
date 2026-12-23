@@ -17,6 +17,10 @@ return Application::configure(basePath: dirname(__DIR__))
             SecurityHeaders::class,
         ]);
 
+        // Tie every session to the account's password hash, so changing or
+        // resetting the password signs out all other sessions.
+        $middleware->authenticateSessions();
+
         $middleware->alias([
             'team.two-factor' => RequireTeamTwoFactor::class,
         ]);

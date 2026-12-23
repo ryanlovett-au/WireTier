@@ -20,12 +20,19 @@ new #[Title('Node Status & Peers')] class extends Component
 
     public string $selectedTokenName = '';
 
-    public function mount()
+    /**
+     * Checked on every request, not only when the page first loads, so a page
+     * left open stops working once the user is no longer a system admin.
+     */
+    public function boot(): void
     {
         if (! auth()->user()->isAdmin()) {
             abort(403);
         }
+    }
 
+    public function mount()
+    {
         $this->tokens = ZerotierToken::where('is_active', true)->get();
 
         if ($this->tokens->count() > 0) {

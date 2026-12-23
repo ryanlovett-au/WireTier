@@ -22,7 +22,11 @@ new #[Title('Audit Log')] class extends Component
 
     public string $filter_search = '';
 
-    public function mount()
+    /**
+     * Checked on every request, not only when the page first loads, so a page
+     * left open stops serving the log once the user's admin role ends.
+     */
+    public function boot(): void
     {
         if (! auth()->user()->isTeamAdmin() && ! auth()->user()->isAdmin()) {
             abort(403);

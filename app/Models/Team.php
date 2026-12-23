@@ -49,6 +49,6 @@ class Team extends Model
 
     public function countUsers(): int
     {
-        return TeamUser::where('team_id', $this->id)->count();
+        return TeamUser::where('team_id', $this->id)->whereHas('user')->count();
     }
 }
