@@ -23,7 +23,10 @@ class NodeState
     public const STANDBY = 'standby';
 
     /** Fields the other node is shown when it asks for this node's status. */
-    private const PUBLIC_FIELDS = ['role', 'name', 'generation', 'promoted_at'];
+    private const PUBLIC_FIELDS = ['role', 'name', 'generation', 'promoted_at', 'scheduler_at'];
+
+    /** The scheduler runs every minute; silence for longer than this (seconds) means it has stopped. */
+    private const SCHEDULER_SILENCE = 300;
 
     protected ?array $data = null;
 
@@ -76,6 +79,28 @@ class NodeState
     public function generation(): int
     {
         return (int) $this->get('generation', 0);
+    }
+
+    /**
+     * Note that the scheduler is running on this node. Called only by the
+     * scheduler itself (routes/console.php), so commands run by hand never
+     * make a node without one look healthy.
+     */
+    public function recordSchedulerRun(): void
+    {
+        $this->put(['scheduler_at' => now()->timestamp]);
+    }
+
+    /** Whether this node's scheduler has run recently. */
+    public function schedulerRunning(): bool
+    {
+        return self::schedulerSeenBy($this->get('scheduler_at'), now()->timestamp);
+    }
+
+    /** Whether a scheduler last heard from at $lastRun was still running at $asOf. */
+    public static function schedulerSeenBy(mixed $lastRun, int $asOf): bool
+    {
+        return is_numeric($lastRun) && $asOf - (int) $lastRun <= self::SCHEDULER_SILENCE;
     }
 
     /**

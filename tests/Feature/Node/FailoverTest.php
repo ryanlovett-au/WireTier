@@ -1,6 +1,7 @@
 <?php
 
 use App\Http\Middleware\RestrictStandbyNode;
+use App\Mail\ZerotierVersionMismatch;
 use App\Models\AuditLog;
 use App\Models\User;
 use App\Providers\NodeServiceProvider;
@@ -12,9 +13,13 @@ use App\Services\Node\NodeManager;
 use App\Services\Node\NodeState;
 use App\Services\Node\PeerUnreachableException;
 use Database\Seeders\SecurityTestSeeder;
+use Illuminate\Config\Repository as ConfigRepository;
+use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\File;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Process;
 use Livewire\Livewire;
 use Symfony\Component\HttpKernel\Exception\HttpException;
@@ -70,11 +75,12 @@ function helperCalls(): array
     return $GLOBALS['wiretierHelperCalls'] ?? [];
 }
 
-function peerReply(?string $role, int $generation = 1, bool $zerotier = false, ?int $promotedAt = null): array
+function peerReply(?string $role, int $generation = 1, bool $zerotier = false, ?int $promotedAt = null, mixed $version = '1.16.2'): array
 {
     return [
         'node' => $role ? ['role' => $role, 'name' => 'other', 'generation' => $generation, 'promoted_at' => $promotedAt] : null,
         'zerotier_active' => $zerotier,
+        'zerotier_version' => $version,
         'sync_pubkey' => 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeKeyForTestsOnlyFakeKeyForTestsOnly00000000',
     ];
 }
@@ -1014,4 +1020,420 @@ test('an up to date root helper is not flagged', function () {
 
     Livewire::actingAs(systemAdmin())->test('pages::node')
         ->assertDontSee('The root helper on this machine is out of date');
+});
+
+// ─── ZeroTier versions on the two nodes ──────────────────────────────
+
+/** A primary whose own ZeroTier is $mine, paired with a standby running $theirs. */
+function nodesRunning(mixed $mine, mixed $theirs, string $role = 'primary'): NodeState
+{
+    $node = useNode(['role' => $role, 'name' => 'syd01', 'generation' => 1, 'promoted_at' => now()->timestamp]);
+
+    fakeHelper([
+        'status' => ['helper_version' => NodeHelper::VERSION, 'zerotier_active' => $role === 'primary', 'zerotier_enabled' => false, 'zerotier_version' => $mine, 'peer_host' => '10.0.0.2', 'peer_port' => 22, 'snapshot_at' => null],
+        'peer-status' => peerReply($role === 'primary' ? 'standby' : 'primary', zerotier: $role !== 'primary', version: $theirs),
+    ]);
+
+    return $node;
+}
+
+test('the primary emails every system admin when the nodes run different ZeroTier versions', function () {
+    Mail::fake();
+    $admin = systemAdmin();
+    $node = nodesRunning('1.16.2', '1.14.0');
+
+    app(NodeManager::class)->watch();
+
+    Mail::assertQueued(ZerotierVersionMismatch::class, fn ($mail) => $mail->hasTo($admin->email)
+        && $mail->thisNode === 'syd01' && $mail->thisVersion === '1.16.2'
+        && $mail->otherNode === 'other' && $mail->otherVersion === '1.14.0');
+    expect($node->refresh()->get('version_alert'))->toBe('1.16.2|1.14.0');
+    expect($node->get('peer.zerotier_version'))->toBe('1.14.0');
+});
+
+test('a version mismatch is emailed once, not every minute', function () {
+    Mail::fake();
+    systemAdmin();
+    nodesRunning('1.16.2', '1.14.0');
+
+    app(NodeManager::class)->watch();
+    $sent = Mail::queued(ZerotierVersionMismatch::class)->count();
+    app(NodeManager::class)->watch();
+    app(NodeManager::class)->watch();
+
+    expect($sent)->toBeGreaterThan(0);
+    expect(Mail::queued(ZerotierVersionMismatch::class))->toHaveCount($sent);
+});
+
+test('matching versions clear the alert, so a later mismatch is emailed again', function () {
+    Mail::fake();
+    systemAdmin();
+    $node = nodesRunning('1.16.2', '1.16.2');
+    $node->put(['version_alert' => '1.16.2|1.14.0']);
+
+    app(NodeManager::class)->watch();
+
+    Mail::assertNothingQueued();
+    expect($node->refresh()->get('version_alert'))->toBeNull();
+});
+
+test('matching versions send nothing', function () {
+    Mail::fake();
+    systemAdmin();
+    $node = nodesRunning('1.16.2', '1.16.2');
+
+    app(NodeManager::class)->watch();
+
+    Mail::assertNothingQueued();
+    expect($node->refresh()->get('version_alert'))->toBeNull();
+});
+
+test('a version that cannot be read is not treated as a mismatch', function (mixed $mine, mixed $theirs) {
+    Mail::fake();
+    systemAdmin();
+    $node = nodesRunning($mine, $theirs);
+
+    app(NodeManager::class)->watch();
+
+    Mail::assertNothingQueued();
+    expect($node->refresh()->get('version_alert'))->toBeNull();
+})->with([
+    'other node has an older helper' => ['1.16.2', null],
+    'this node cannot read it' => ['', '1.16.2'],
+    'not a version' => ['1.16.2', '1.16.2; rm -rf /'],
+]);
+
+test('the standby does not send the version email', function () {
+    Mail::fake();
+    systemAdmin();
+    nodesRunning('1.14.0', '1.16.2', role: 'standby');
+
+    app(NodeManager::class)->watch();
+
+    Mail::assertNothingQueued();
+});
+
+test('a mail failure never stops the role check', function () {
+    systemAdmin();
+    nodesRunning('1.16.2', '1.14.0');
+    Mail::shouldReceive('to')->andThrow(new RuntimeException('mail is down'));
+
+    expect(app(NodeManager::class)->watch())->toBe('Primary; ZeroTier is running.');
+});
+
+test('the page shows both ZeroTier versions and warns when they differ', function () {
+    Mail::fake();
+    $admin = systemAdmin();
+    nodesRunning('1.16.2', '1.14.0');
+    app(NodeManager::class)->checkPeer();
+
+    Livewire::actingAs($admin)->test('pages::node')
+        ->assertSee('The two nodes run different ZeroTier versions')
+        ->assertSee('This node has 1.16.2 and the other node has 1.14.0');
+});
+
+test('the page shows no version warning when the nodes match', function () {
+    $admin = systemAdmin();
+    nodesRunning('1.16.2', '1.16.2');
+    app(NodeManager::class)->checkPeer();
+
+    Livewire::actingAs($admin)->test('pages::node')
+        ->assertSee('ZeroTier version')
+        ->assertSee('1.16.2')
+        ->assertDontSee('The two nodes run different ZeroTier versions');
+});
+
+test('the version email names both nodes and versions, with node names as inert text', function () {
+    $mail = new ZerotierVersionMismatch('syd01', '1.16.2', '[click](https://evil.example)', '1.14.0');
+
+    $mail->assertSeeInHtml('1.16.2');
+    $mail->assertSeeInHtml('1.14.0');
+    $mail->assertSeeInHtml('syd01');
+    $mail->assertDontSeeInHtml('href="https://evil.example"', false);
+    $mail->assertHasSubject('ZeroTier versions differ between the '.config('app.name').' nodes');
+});
+
+test('a refused promotion leaves its reason in the log', function () {
+    Log::spy();
+    $node = useNode(['role' => 'standby', 'generation' => 0]);
+    receiveSnapshot($node);
+    fakeHelper(['peer-status' => peerReply('primary', zerotier: true)]);
+
+    expect(fn () => app(NodeManager::class)->promote())->toThrow(NodeException::class);
+
+    Log::shouldHaveReceived('warning')->withArgs(fn ($message) => str_contains($message, 'Promotion to primary did not go ahead: The other node is still running as primary'));
+});
+
+// ─── Refusals are always visible ─────────────────────────────────────
+
+test('a refused promotion says why inside the dialog, and the node stays on standby', function () {
+    $node = useNode(['role' => 'standby', 'operator_email' => 'operator@standby.local']);
+    receiveSnapshot($node);
+    fakeDumper();
+    fakeHelper(['peer-status' => peerReply('primary', zerotier: true)]);
+    $operator = User::factory()->create(['email' => 'operator@standby.local']);
+
+    Livewire::actingAs($operator)->test('pages::node')
+        ->call('confirmPromote')
+        ->set('password', 'password')
+        ->call('promote')
+        ->assertNoRedirect()
+        ->assertSee('This node was not promoted')
+        ->assertSee('The other node is still running as primary. Switch it to standby first, then promote this one.')
+        ->call('confirmPromote')
+        ->assertDontSee('This node was not promoted');
+
+    expect($node->refresh()->isStandby())->toBeTrue();
+});
+
+test('a failed step of promotion says why inside the dialog', function () {
+    $node = useNode(['role' => 'standby', 'operator_email' => 'operator@standby.local']);
+    receiveSnapshot($node);
+    fakeDumper();
+    fakeHelper(['peer-status' => peerReply('standby'), 'activate' => 'could not start ZeroTier']);
+    $operator = User::factory()->create(['email' => 'operator@standby.local']);
+
+    Livewire::actingAs($operator)->test('pages::node')
+        ->call('confirmPromote')
+        ->set('password', 'password')
+        ->call('promote')
+        ->assertSee('This node was not promoted')
+        ->assertSee('Could not start ZeroTier.');
+
+    expect($node->refresh()->isStandby())->toBeTrue();
+});
+
+test('a refused step-down says why inside the dialog', function () {
+    $node = useNode(['role' => 'primary', 'generation' => 1]);
+    fakeHelper(['status' => ['helper_version' => NodeHelper::VERSION, 'zerotier_active' => true, 'zerotier_enabled' => false, 'peer_host' => '', 'peer_port' => 22, 'snapshot_at' => null]]);
+
+    Livewire::actingAs(systemAdmin())->test('pages::node')
+        ->call('confirmDemote')
+        ->set('password', 'password')
+        ->call('demote')
+        ->assertNoRedirect()
+        ->assertSee('This node was not switched to standby');
+
+    expect($node->refresh()->isPrimary())->toBeTrue();
+});
+
+test('the app layouts can show notices', function (string $url) {
+    $this->actingAs(systemAdmin())->get($url)->assertOk()->assertSee('<ui-toast', false);
+})->with(['/node', '/zerotier/networks', '/settings/profile']);
+
+// ─── The configuration cache (every deploy runs "config:cache") ──────
+
+/**
+ * Boot the node provider the way a new request would after "config:cache"
+ * ran while the settings in $cached were in force.
+ */
+function bootFromConfigCache(array $cached, string $role, Closure $callback): void
+{
+    $live = app('config');
+
+    try {
+        app()->instance('config', new ConfigRepository($cached));
+        useNode(['role' => $role, 'generation' => 1]);
+        (new NodeServiceProvider(app()))->register();
+
+        $callback();
+    } finally {
+        File::deleteDirectory(config('wiretier.node.state_path'));
+        app()->instance('config', $live);
+    }
+}
+
+/** What "config:cache" writes when it runs on a standby whose main settings are MySQL and Redis. */
+function configCachedOnStandby(): array
+{
+    $live = app('config');
+
+    try {
+        app()->instance('config', new ConfigRepository(array_replace_recursive($live->all(), [
+            'database' => ['default' => 'mysql'],
+            'session' => ['driver' => 'redis'],
+            'cache' => ['default' => 'redis'],
+            'queue' => ['default' => 'redis'],
+        ])));
+
+        NodeServiceProvider::useStandbyConfig();
+
+        return config()->all();
+    } finally {
+        app()->instance('config', $live);
+    }
+}
+
+test('a config cache built on a standby still records the main database', function () {
+    $cached = configCachedOnStandby();
+
+    expect($cached['database']['default'])->toBe('standby');
+    expect($cached['wiretier']['node']['primary'])->toBe([
+        'database.default' => 'mysql',
+        'session.driver' => 'redis',
+        'cache.default' => 'redis',
+        'queue.default' => 'redis',
+    ]);
+});
+
+test('a standby booted from a cache built on standby knows its main database, so it can be promoted', function () {
+    bootFromConfigCache(configCachedOnStandby(), 'standby', function () {
+        expect(config('database.default'))->toBe('standby');
+        expect(NodeServiceProvider::primaryConnection())->toBe('mysql');
+
+        NodeServiceProvider::usePrimaryConfig();
+
+        expect(config('database.default'))->toBe('mysql');
+        expect(config('session.driver'))->toBe('redis');
+        expect(config('cache.default'))->toBe('redis');
+        expect(config('queue.default'))->toBe('redis');
+    });
+});
+
+test('a primary booted from a cache built on standby uses its main settings, not the cached standby ones', function () {
+    bootFromConfigCache(configCachedOnStandby(), 'primary', function () {
+        expect(config('database.default'))->toBe('mysql');
+        expect(config('session.driver'))->toBe('redis');
+        expect(config('cache.default'))->toBe('redis');
+        expect(config('queue.default'))->toBe('redis');
+        expect(NodeServiceProvider::primaryConnection())->toBe('mysql');
+    });
+});
+
+test('a standby booted from a cache built on the primary runs on its own disk', function () {
+    $cached = array_replace_recursive(config()->all(), ['database' => ['default' => 'mysql'], 'session' => ['driver' => 'redis']]);
+
+    bootFromConfigCache($cached, 'standby', function () {
+        expect(config('database.default'))->toBe('standby');
+        expect(config('session.driver'))->toBe('file');
+        expect(NodeServiceProvider::primaryConnection())->toBe('mysql');
+    });
+});
+
+// ─── Straight after a promotion ──────────────────────────────────────
+
+test('a node just promoted shows neither the setup guide nor a stale copy warning', function () {
+    $peer = ['reachable' => true, 'role' => 'standby', 'generation' => 1, 'zerotier_active' => false, 'checked_at' => now()->timestamp, 'error' => null];
+    $node = useNode(['role' => 'primary', 'generation' => 2, 'promoted_at' => now()->timestamp, 'last_push_ok_at' => null, 'peer' => $peer]);
+    fakeHelper([]);
+    $admin = systemAdmin();
+
+    Livewire::actingAs($admin)->test('pages::node')
+        ->assertDontSee('Set up a standby node')
+        ->assertDontSee('No copy has been delivered');
+
+    // Still nothing delivered well after the promotion: that is a fault.
+    $node->put(['promoted_at' => now()->subHour()->timestamp]);
+
+    Livewire::actingAs($admin)->test('pages::node')
+        ->assertDontSee('Set up a standby node')
+        ->assertSee('No copy has been delivered');
+});
+
+// ─── The scheduler heartbeat ─────────────────────────────────────────
+
+/** A primary's record of a reachable standby, whose scheduler last ran at $schedulerAt. */
+function standbyLastSeen(?int $schedulerAt, ?int $checkedAt = null): array
+{
+    return ['reachable' => true, 'role' => 'standby', 'generation' => 0, 'zerotier_active' => false, 'scheduler_at' => $schedulerAt, 'checked_at' => $checkedAt ?? now()->timestamp, 'error' => null];
+}
+
+test('the scheduler records a heartbeat on both roles and nothing on a standalone node', function (?string $role) {
+    $node = useNode($role ? ['role' => $role, 'generation' => 1] : []);
+    $event = collect(app(Schedule::class)->events())->first(fn ($event) => $event->description === 'node:heartbeat');
+
+    expect($event)->not->toBeNull();
+    expect($event->expression)->toBe('* * * * *');
+    expect($event->filtersPass(app()))->toBe($role !== null);
+
+    if ($role) {
+        $event->run(app());
+
+        expect($node->refresh()->schedulerRunning())->toBeTrue();
+        expect(json_decode(File::get($node->path('status.json')), true)['scheduler_at'])->toBe($node->get('scheduler_at'));
+    }
+})->with(['primary', 'standby', 'standalone' => null]);
+
+test('a role check run by hand does not count as the scheduler running', function () {
+    $node = useNode(['role' => 'standby', 'generation' => 0]);
+    fakeHelper(['peer-status' => peerReply('primary', zerotier: true)]);
+
+    $this->artisan('node:watch')->assertSuccessful();
+
+    expect($node->refresh()->schedulerRunning())->toBeFalse();
+});
+
+test('checking the other node picks up its heartbeat', function (mixed $reported, ?int $expected) {
+    $node = useNode(['role' => 'primary', 'generation' => 1]);
+    $reply = peerReply('standby');
+    $reply['node']['scheduler_at'] = $reported;
+    fakeHelper(['peer-status' => $reply]);
+
+    app(NodeManager::class)->checkPeer();
+
+    expect($node->refresh()->get('peer.scheduler_at'))->toBe($expected);
+})->with([[1798111300, 1798111300], [null, null], ['soon', null]]);
+
+test('the primary\'s page warns when the standby\'s scheduler has stopped or never ran', function (?int $secondsAgo) {
+    useNode([
+        'role' => 'primary', 'generation' => 1, 'last_push_ok_at' => now()->timestamp, 'scheduler_at' => now()->timestamp,
+        'peer' => standbyLastSeen($secondsAgo === null ? null : now()->timestamp - $secondsAgo),
+    ]);
+    fakeHelper([]);
+
+    Livewire::actingAs(systemAdmin())->test('pages::node')
+        ->assertSee('The scheduler is not running on the standby')
+        ->assertDontSee('The scheduler is not running on this node');
+})->with(['stopped' => 301, 'never ran' => null]);
+
+test('the primary does not blame the standby for its own stopped scheduler', function () {
+    // This node last checked the standby an hour ago, and it was fine then.
+    $hourAgo = now()->subHour()->timestamp;
+    useNode([
+        'role' => 'primary', 'generation' => 1, 'last_push_ok_at' => $hourAgo, 'scheduler_at' => $hourAgo,
+        'peer' => standbyLastSeen($hourAgo - 30, checkedAt: $hourAgo),
+    ]);
+    fakeHelper([]);
+
+    Livewire::actingAs(systemAdmin())->test('pages::node')
+        ->assertSee('The scheduler is not running on this node')
+        ->assertSee('schedule:run')
+        ->assertDontSee('The scheduler is not running on the standby');
+});
+
+test('no scheduler warning is shown when both are running, or before failover is set up', function (array $state) {
+    useNode($state === [] ? [] : $state + ['scheduler_at' => now()->timestamp, 'peer' => standbyLastSeen(now()->timestamp - 60)]);
+    fakeHelper([]);
+
+    Livewire::actingAs(systemAdmin())->test('pages::node')
+        ->assertDontSee('The scheduler is not running');
+})->with([
+    'both running' => [['role' => 'primary', 'generation' => 1]],
+    'standalone' => [[]],
+]);
+
+test('the promote dialog warns about a missing scheduler but still allows the promotion', function () {
+    $node = useNode(['role' => 'standby', 'operator_email' => 'operator@standby.local']);
+    receiveSnapshot($node);
+    fakeDumper();
+    fakeHelper(['peer-status' => peerReply('standby'), 'activate' => ['activated' => true]]);
+    $operator = User::factory()->create(['email' => 'operator@standby.local']);
+
+    Livewire::actingAs($operator)->test('pages::node')
+        ->call('confirmPromote')
+        ->assertSee('This node has no scheduler running')
+        ->set('password', 'password')
+        ->call('promote')
+        ->assertRedirect(route('login', ['node' => 'promoted']));
+
+    expect($node->refresh()->isPrimary())->toBeTrue();
+});
+
+test('the promote dialog has no scheduler warning when it is running', function () {
+    useNode(['role' => 'standby', 'operator_email' => 'operator@standby.local', 'scheduler_at' => now()->timestamp]);
+    fakeHelper(['peer-status' => peerReply('standby')]);
+
+    Livewire::actingAs(User::factory()->create(['email' => 'operator@standby.local']))->test('pages::node')
+        ->call('confirmPromote')
+        ->assertDontSee('This node has no scheduler running');
 });

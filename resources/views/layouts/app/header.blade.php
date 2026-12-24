@@ -63,6 +63,10 @@
 
         {{ $slot }}
 
+        @persist('toast')
+            <flux:toast />
+        @endpersist
+
         @fluxScripts(['nonce' => Vite::cspNonce()])
     </body>
 </html>

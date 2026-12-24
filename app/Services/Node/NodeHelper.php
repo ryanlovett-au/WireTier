@@ -14,7 +14,7 @@ use InvalidArgumentException;
 class NodeHelper
 {
     /** Must match VERSION in bin/wiretier-node. Raise both when the helper changes. */
-    public const VERSION = 2;
+    public const VERSION = 3;
 
     private const COMMANDS = ['status', 'peer-status', 'pair-info', 'push', 'activate', 'deactivate', 'zt-start', 'zt-stop'];
 
@@ -41,6 +41,12 @@ class NodeHelper
         }
 
         return $path === '' ? $base : $base.DIRECTORY_SEPARATOR.ltrim($path, DIRECTORY_SEPARATOR);
+    }
+
+    /** A ZeroTier version as the helper reports it (1.16.2), or null if it is missing or not a version. */
+    public static function zerotierVersion(mixed $value): ?string
+    {
+        return is_string($value) && preg_match('/^\d+(\.\d+){1,3}$/', $value) ? $value : null;
     }
 
     /** Whether the root copy of the helper is older than the one this release ships. */

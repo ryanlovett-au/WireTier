@@ -73,6 +73,7 @@ With release-based deploys (Laravel Forge zero downtime, Envoyer, Deployer) the 
 
 - Every command the page shows goes through `current`, never a release folder, and the root helper records the `current` path.
 - The role, the copy inbox and the standby sign-in database all live under `storage/app/node`, which those deploys share between releases.
+- Deploying to a standby is safe. A deploy runs `config:cache`, which on a standby records the standby's settings; the main database, session, cache and queue settings are recorded beside them, and the node's role decides which are used.
 
 The root helper at `/usr/local/sbin/wiretier-node` is a copy, so a deploy does not update it. When a new release ships a newer helper, the High Availability page says so and shows the command. On each node, as root:
 
@@ -81,6 +82,24 @@ sudo bash /path/to/wiretier/current/bin/wiretier-node update
 ```
 
 It installs the new helper and records where WireTier lives. The role, the other node's address and the keys stay as they are, and ZeroTier is not touched.
+
+## ZeroTier versions
+
+Both nodes must run the same ZeroTier version, because the standby takes over the primary's controller files exactly as they are. Each node reports its version, the High Availability page shows both, and the primary compares them every minute. When they differ it emails every system admin (verified members of the admin team) and shows a warning on the page. The email is sent once for each mismatch found, not every minute, and again if the versions change and still differ.
+
+Upgrade ZeroTier on the standby first, then switch over and upgrade the other node.
+
+## The scheduler on both nodes
+
+The scheduler must run on **both** nodes, the standby included. A standby without one can still be promoted, but it would then send no copies and would not start ZeroTier after a reboot.
+
+Each node records when its scheduler last ran, and the High Availability page shows the time for both. After five minutes of silence, or if it has never run:
+
+- a node warns on its own page, with the crontab line to add
+- the primary warns that the standby's scheduler has stopped
+- the promote dialog warns too, but does not stop you: in an emergency, promote first and turn the scheduler on afterwards
+
+Commands run by hand do not count. The time comes from the other machine's clock, so keep both in step with NTP. After an upgrade, the warning can show for the standby until it runs the same WireTier version.
 
 ## Load balancer
 
@@ -156,6 +175,6 @@ Not copied: `.env`, the application code, and Redis. After a failover users sign
 
 - **"The node helper is not responding"**: run `sudo -u www-data sudo -n /usr/local/sbin/wiretier-node status`. If it asks for a password, `/etc/sudoers.d/wiretier-node` is missing or names a different web user; run the install command again.
 - **"Other node unreachable"**: from this node, as root, `ssh -i /etc/wiretier/id_ed25519 -o UserKnownHostsFile=/etc/wiretier/known_hosts wiretier-sync@OTHER status`. A host key error means the other machine was rebuilt; run `wiretier-node set-peer` to record it afresh.
-- **No copies arriving**: check the scheduler is running on the primary, then run `php artisan node:replicate --dump` there and read the message.
+- **No copies arriving**: check "Scheduler last ran" on the primary's page, then run `php artisan node:replicate --dump` there and read the message.
 - **Promotion says there is no database dump yet**: the first dump goes out within five minutes of setup, or at once with `php artisan node:replicate --dump` on the primary.
 - **A promotion needs undoing by hand**: the ZeroTier files it replaced are kept in `/var/lib/wiretier-node/replaced-*.tgz`.

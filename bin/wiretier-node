@@ -29,7 +29,7 @@ umask 077
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export LC_ALL=C
 
-readonly VERSION=2
+readonly VERSION=3
 readonly ETC=/etc/wiretier
 readonly CONF="$ETC/node.conf"
 readonly INSTALLED=/usr/local/sbin/wiretier-node
@@ -67,6 +67,17 @@ bool() {
 
 zt_active() {
     systemctl is-active --quiet "$ZT_SERVICE"
+}
+
+# The installed ZeroTier version (for example 1.16.2), or nothing if it
+# cannot be read. Works whether or not the service is running.
+zt_version() {
+    local out
+    out=$(zerotier-one -v 2> /dev/null || zerotier-cli -v 2> /dev/null || true)
+    out=${out%%$'\n'*}
+    if [[ $out =~ ^[0-9]+(\.[0-9]+){1,3}$ ]]; then
+        printf '%s' "$out"
+    fi
 }
 
 valid_host() {
@@ -135,8 +146,8 @@ cmd_status() {
         snapshot_at=${snapshot_at:-null}
     fi
 
-    printf '{"helper_version":%s,"zerotier_active":%s,"zerotier_enabled":%s,"peer_host":"%s","peer_port":%s,"snapshot_at":%s}\n' \
-        "$VERSION" "$(bool zt_active)" "$(bool systemctl is-enabled --quiet "$ZT_SERVICE")" \
+    printf '{"helper_version":%s,"zerotier_active":%s,"zerotier_enabled":%s,"zerotier_version":"%s","peer_host":"%s","peer_port":%s,"snapshot_at":%s}\n' \
+        "$VERSION" "$(bool zt_active)" "$(bool systemctl is-enabled --quiet "$ZT_SERVICE")" "$(zt_version)" \
         "$PEER_HOST" "$PEER_PORT" "$snapshot_at"
 }
 
@@ -282,8 +293,8 @@ remote_status() {
         node=$raw
     fi
 
-    printf '{"node":%s,"helper_version":%s,"zerotier_active":%s,"sync_pubkey":"%s"}\n' \
-        "$node" "$VERSION" "$(bool zt_active)" "$(own_public_key)"
+    printf '{"node":%s,"helper_version":%s,"zerotier_active":%s,"zerotier_version":"%s","sync_pubkey":"%s"}\n' \
+        "$node" "$VERSION" "$(bool zt_active)" "$(zt_version)" "$(own_public_key)"
 }
 
 remote_receive() {

@@ -46,6 +46,10 @@ new #[Title('High Availability')] class extends Component
     #[Locked]
     public string $final_copy_error = '';
 
+    /** Why the last promotion or step-down was refused, shown in its dialog. */
+    #[Locked]
+    public string $action_error = '';
+
     /**
      * Checked on every request. On the primary this page is for system
      * admins; on a standby it is for that node's own operator account, the
@@ -170,6 +174,7 @@ new #[Title('High Availability')] class extends Component
 
         $this->reset('password', 'confirm_peer_down');
         $this->resetValidation();
+        $this->action_error = '';
 
         // Check first, so the confirmation can say what it found.
         $this->peer_unreachable = ! $nodes->checkPeer()['reachable'];
@@ -185,6 +190,7 @@ new #[Title('High Availability')] class extends Component
         }
 
         $this->checkPassword();
+        $this->action_error = '';
 
         try {
             $nodes->promote(
@@ -198,10 +204,11 @@ new #[Title('High Availability')] class extends Component
 
             return;
         } catch (NodeException $e) {
+            // Shown in the dialog itself, which stays open: the reason a
+            // promotion was refused must never depend on a passing notice.
+            $this->action_error = $e->describe();
             $this->reset('password', 'confirm_peer_down');
             unset($this->state, $this->local, $this->snapshot);
-            Flux::modal('promoteConfirm')->close();
-            Flux::toast(variant: 'danger', heading: 'Not Promoted', duration: 0, text: $e->describe());
 
             return;
         }
@@ -220,6 +227,7 @@ new #[Title('High Availability')] class extends Component
         $this->reset('password', 'without_final_copy');
         $this->resetValidation();
         $this->final_copy_error = '';
+        $this->action_error = '';
 
         Flux::modal('demoteConfirm')->show();
     }
@@ -231,6 +239,7 @@ new #[Title('High Availability')] class extends Component
         }
 
         $this->checkPassword();
+        $this->action_error = '';
 
         try {
             $nodes->demote(
@@ -243,10 +252,9 @@ new #[Title('High Availability')] class extends Component
 
             return;
         } catch (NodeException $e) {
+            $this->action_error = $e->describe();
             $this->reset('password', 'without_final_copy');
             unset($this->state, $this->local);
-            Flux::modal('demoteConfirm')->close();
-            Flux::toast(variant: 'danger', heading: 'Not Switched', duration: 0, text: $e->describe());
 
             return;
         }
@@ -305,12 +313,22 @@ new #[Title('High Availability')] class extends Component
     // Setup progress, worked out from what the nodes report.
     $paired = $peerHost && ($peer['reachable'] ?? false) && ($peer['role'] ?? null) === 'standby';
     $copied = $paired && $state->get('last_push_ok_at');
-    $showSetup = $state->isStandalone() || ($state->isPrimary() && ! $copied);
+    // A promotion clears the record of delivered copies, but a pair that has
+    // already failed over (generation above 1) needs no setting up.
+    $showSetup = $state->isStandalone() || ($state->isPrimary() && ! $copied && ! ($paired && $state->generation() > 1));
 
     // Exact commands for this install, ready to paste.
     $script = NodeHelper::appPath('bin/wiretier-node');
     $artisan = 'sudo -u '.$this->webUser.' php '.NodeHelper::appPath('artisan');
     $helperOutdated = NodeHelper::outdated($local);
+    $localZerotier = $helperReady ? NodeHelper::zerotierVersion($local['zerotier_version'] ?? null) : null;
+    $peerZerotier = ($peer['reachable'] ?? false) ? NodeHelper::zerotierVersion($peer['zerotier_version'] ?? null) : null;
+    // The other node's scheduler is judged as of the moment it was checked: if
+    // this node stopped checking, that says nothing about the other one.
+    $schedulerRunning = $state->isStandalone() || $state->schedulerRunning();
+    $peerSchedulerStopped = $state->isPrimary() && $paired
+        && ! NodeState::schedulerSeenBy($peer['scheduler_at'] ?? null, (int) ($peer['checked_at'] ?? 0));
+    $zerotierMismatch = $localZerotier && $peerZerotier && $localZerotier !== $peerZerotier;
     $peerPort = $helperReady ? (int) ($local['peer_port'] ?? 22) : 22;
     $sshTest = 'sudo ssh -i /etc/wiretier/id_ed25519 -o UserKnownHostsFile=/etc/wiretier/known_hosts'.($peerPort !== 22 ? ' -p '.$peerPort : '').' wiretier-sync@'.$peerHost.' status';
 @endphp
@@ -441,6 +459,42 @@ new #[Title('High Availability')] class extends Component
         </flux:card>
     @endif
 
+    @if (! $schedulerRunning)
+        <flux:callout icon="exclamation-triangle" variant="danger" class="mb-6">
+            <flux:callout.heading>The scheduler is not running on this node</flux:callout.heading>
+            <flux:callout.text>
+                It last ran: {{ $state->get('scheduler_at') ? $this->ago($state->get('scheduler_at')) : 'never recorded' }}.
+                @if ($state->isPrimary())
+                    Without it no copies are sent to the standby, and ZeroTier will not start again if this machine reboots.
+                @else
+                    This node can still be promoted, but it would then send no copies, and ZeroTier would not start again if this machine reboots.
+                @endif
+                In Laravel Forge, turn on the scheduler for this site. Otherwise add this line to the crontab of <code class="text-xs">{{ $this->webUser }}</code>:
+            </flux:callout.text>
+            <div class="mt-3"><x-command :value="'* * * * * php '.NodeHelper::appPath('artisan').' schedule:run'" /></div>
+        </flux:callout>
+    @endif
+
+    @if ($peerSchedulerStopped)
+        <flux:callout icon="exclamation-triangle" variant="danger" class="mb-6">
+            <flux:callout.heading>The scheduler is not running on the standby</flux:callout.heading>
+            <flux:callout.text>
+                It last ran: {{ ($peer['scheduler_at'] ?? null) ? $this->ago($peer['scheduler_at']) : 'never reported' }}.
+                If the standby were promoted now it would send no copies, and ZeroTier would not start again after a reboot.
+                Turn on the scheduler for WireTier on that machine. If it is already on, check that both nodes run the same WireTier version and that their clocks agree.
+            </flux:callout.text>
+        </flux:callout>
+    @endif
+
+    @if ($zerotierMismatch)
+        <flux:callout icon="exclamation-triangle" variant="warning" class="mb-6">
+            <flux:callout.heading>The two nodes run different ZeroTier versions</flux:callout.heading>
+            <flux:callout.text>
+                This node has {{ $localZerotier }} and the other node has {{ $peerZerotier }}. The standby takes over the primary's controller files exactly as they are, so a failover between different versions may not work. Bring both to the same version, the standby first.
+            </flux:callout.text>
+        </flux:callout>
+    @endif
+
     @if (! $state->isStandalone())
         {{-- ─── The two nodes ──────────────────────────────────── --}}
         <div class="grid gap-4 md:grid-cols-2 mb-6">
@@ -462,6 +516,8 @@ new #[Title('High Availability')] class extends Component
                             @endif
                         </dd>
                     </div>
+                    <div class="flex justify-between gap-4"><dt class="text-zinc-500">ZeroTier version</dt><dd class="font-mono text-xs">{{ $localZerotier ?? '-' }}</dd></div>
+                    <div class="flex justify-between gap-4"><dt class="text-zinc-500">Scheduler last ran</dt><dd>{{ $this->ago($state->get('scheduler_at')) }}</dd></div>
                     <div class="flex justify-between gap-4"><dt class="text-zinc-500">Promotions</dt><dd>{{ $state->generation() }}</dd></div>
                     <div class="flex justify-between gap-4"><dt class="text-zinc-500">Health check</dt><dd class="font-mono text-xs whitespace-nowrap">/up - {{ $state->isStandby() ? '503' : '200' }}</dd></div>
                 </dl>
@@ -493,6 +549,8 @@ new #[Title('High Availability')] class extends Component
                             @endif
                         </dd>
                     </div>
+                    <div class="flex justify-between gap-4"><dt class="text-zinc-500">ZeroTier version</dt><dd class="font-mono text-xs">{{ $peerZerotier ?? '-' }}</dd></div>
+                    <div class="flex justify-between gap-4"><dt class="text-zinc-500">Scheduler last ran</dt><dd>{{ $this->ago($peer['scheduler_at'] ?? null) }}</dd></div>
                     <div class="flex justify-between gap-4"><dt class="text-zinc-500">Promotions</dt><dd>{{ $peer && $peer['reachable'] ? $peer['generation'] : '-' }}</dd></div>
                     <div class="flex justify-between gap-4"><dt class="text-zinc-500">Last checked</dt><dd>{{ $this->ago($peer['checked_at'] ?? null) }}</dd></div>
                 </dl>
@@ -519,7 +577,7 @@ new #[Title('High Availability')] class extends Component
                             <flux:callout.heading>The last copy failed {{ $this->ago($state->get('last_push.at')) }}</flux:callout.heading>
                             <flux:callout.text>{{ $state->get('last_push.error') }}</flux:callout.text>
                         </flux:callout>
-                    @elseif ($this->stale($state->get('last_push_ok_at')))
+                    @elseif ($this->stale($state->get('last_push_ok_at') ?? $state->get('promoted_at')))
                         <flux:callout icon="clock" variant="warning" class="mt-4">
                             <flux:callout.text>No copy has been delivered in the last {{ config('wiretier.node.stale_minutes') }} minutes. Check that the scheduler is running on this node.</flux:callout.text>
                         </flux:callout>
@@ -630,6 +688,22 @@ new #[Title('High Availability')] class extends Component
             ZeroTier will start here as the controller for every network, and users will be served by this node.
         </flux:subheading>
 
+        @if ($action_error)
+            <flux:callout icon="x-circle" variant="danger" class="mb-4">
+                <flux:callout.heading>This node was not promoted</flux:callout.heading>
+                <flux:callout.text>{{ $action_error }}</flux:callout.text>
+            </flux:callout>
+        @endif
+
+        @if (! $schedulerRunning)
+            <flux:callout icon="exclamation-triangle" variant="warning" class="mb-4">
+                <flux:callout.heading>This node has no scheduler running</flux:callout.heading>
+                <flux:callout.text>
+                    You can still promote it. Until the scheduler is turned on it will send no copies to the other node, and ZeroTier will not start again if this machine reboots.
+                </flux:callout.text>
+            </flux:callout>
+        @endif
+
         @if ($peer_unreachable)
             <flux:callout icon="exclamation-triangle" variant="danger" class="mb-4">
                 <flux:callout.heading>The other node cannot be reached</flux:callout.heading>
@@ -656,6 +730,13 @@ new #[Title('High Availability')] class extends Component
             ZeroTier stops here straight away. Nobody can join a network, be authorised or change anything until a node is promoted.
             You will be signed out and will need this node's standby sign-in to get back in.
         </flux:subheading>
+
+        @if ($action_error)
+            <flux:callout icon="x-circle" variant="danger" class="mb-4">
+                <flux:callout.heading>This node was not switched to standby</flux:callout.heading>
+                <flux:callout.text>{{ $action_error }}</flux:callout.text>
+            </flux:callout>
+        @endif
 
         @if ($final_copy_error)
             <flux:callout icon="exclamation-triangle" variant="danger" class="mb-4">

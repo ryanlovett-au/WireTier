@@ -2,11 +2,14 @@
 
 namespace App\Services\Node;
 
+use App\Mail\ZerotierVersionMismatch;
 use App\Models\AuditLog;
+use App\Models\TeamUser;
 use App\Models\User;
 use App\Providers\NodeServiceProvider;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Mail;
 use Throwable;
 
 /**
@@ -43,11 +46,11 @@ class NodeManager
     /**
      * Ask the other node what it is doing, and remember the answer.
      *
-     * @return array{reachable: bool, role: ?string, name: ?string, generation: int, promoted_at: ?int, zerotier_active: bool, checked_at: int, error: ?string}
+     * @return array{reachable: bool, role: ?string, name: ?string, generation: int, promoted_at: ?int, zerotier_active: bool, zerotier_version: ?string, scheduler_at: ?int, checked_at: int, error: ?string}
      */
     public function checkPeer(): array
     {
-        $peer = ['reachable' => false, 'role' => null, 'name' => null, 'generation' => 0, 'promoted_at' => null, 'zerotier_active' => false, 'checked_at' => now()->timestamp, 'error' => null];
+        $peer = ['reachable' => false, 'role' => null, 'name' => null, 'generation' => 0, 'promoted_at' => null, 'zerotier_active' => false, 'zerotier_version' => null, 'scheduler_at' => null, 'checked_at' => now()->timestamp, 'error' => null];
 
         try {
             $reply = $this->helper->run('peer-status', 30);
@@ -60,6 +63,8 @@ class NodeManager
                 'generation' => (int) data_get($reply, 'node.generation', 0),
                 'promoted_at' => is_numeric(data_get($reply, 'node.promoted_at')) ? (int) data_get($reply, 'node.promoted_at') : null,
                 'zerotier_active' => (bool) ($reply['zerotier_active'] ?? false),
+                'zerotier_version' => NodeHelper::zerotierVersion($reply['zerotier_version'] ?? null),
+                'scheduler_at' => is_numeric(data_get($reply, 'node.scheduler_at')) ? (int) data_get($reply, 'node.scheduler_at') : null,
             ]);
         } catch (NodeException $e) {
             $peer['error'] = $e->describe();
@@ -191,7 +196,14 @@ class NodeManager
      */
     public function promote(bool $peerConfirmedDown = false, ?string $by = null): void
     {
-        $this->exclusively(fn () => $this->becomePrimary($peerConfirmedDown, $by), wait: true);
+        try {
+            $this->exclusively(fn () => $this->becomePrimary($peerConfirmedDown, $by), wait: true);
+        } catch (NodeException $e) {
+            // The person is told on the page; the log keeps the reason too.
+            Log::warning('Promotion to primary did not go ahead: '.$e->describe());
+
+            throw $e;
+        }
     }
 
     protected function becomePrimary(bool $peerConfirmedDown, ?string $by): void
@@ -274,7 +286,13 @@ class NodeManager
      */
     public function demote(bool $withoutFinalCopy = false, ?string $by = null): void
     {
-        $this->exclusively(fn () => $this->becomeStandby($withoutFinalCopy, $by), wait: true);
+        try {
+            $this->exclusively(fn () => $this->becomeStandby($withoutFinalCopy, $by), wait: true);
+        } catch (NodeException $e) {
+            Log::warning('Switching to standby did not go ahead: '.$e->describe());
+
+            throw $e;
+        }
     }
 
     protected function becomeStandby(bool $withoutFinalCopy, ?string $by): void
@@ -355,6 +373,8 @@ class NodeManager
 
         $peer = empty($local['peer_host']) ? null : $this->checkPeer();
 
+        $this->compareZerotierVersions($local, $peer);
+
         if ($this->state->isStandby()) {
             if ($local['zerotier_active'] ?? false) {
                 $this->helper->run('zt-stop', 60);
@@ -384,6 +404,80 @@ class NodeManager
         }
 
         return 'Primary; ZeroTier is running.';
+    }
+
+    /**
+     * Both nodes must run the same ZeroTier version: the standby takes over
+     * the primary's controller files as they are. When the versions differ,
+     * the primary emails the system admins, once for each mismatch found.
+     * (The standby cannot: it has no user accounts and no mail queue.)
+     *
+     * Never fails the role check it runs inside.
+     */
+    protected function compareZerotierVersions(array $local, ?array $peer): void
+    {
+        try {
+            $mine = NodeHelper::zerotierVersion($local['zerotier_version'] ?? null);
+            $theirs = ($peer['reachable'] ?? false) ? ($peer['zerotier_version'] ?? null) : null;
+
+            // Unknown on either side (unreachable, or a helper too old to
+            // report it): nothing can be concluded, so nothing changes.
+            if ($mine === null || $theirs === null) {
+                return;
+            }
+
+            if ($mine === $theirs) {
+                if ($this->state->get('version_alert') !== null) {
+                    $this->state->put(['version_alert' => null]);
+                }
+
+                return;
+            }
+
+            $mismatch = $mine.'|'.$theirs;
+
+            if (! $this->state->isPrimary() || $this->state->get('version_alert') === $mismatch) {
+                return;
+            }
+
+            Log::warning("ZeroTier versions differ between the nodes: {$mine} here, {$theirs} on the other node.");
+
+            $recipients = $this->systemAdminEmails();
+
+            foreach ($recipients as $email) {
+                Mail::to($email)->queue(new ZerotierVersionMismatch(
+                    (string) $this->state->get('name', 'This node'),
+                    $mine,
+                    (string) ($peer['name'] ?? $local['peer_host'] ?? 'The other node'),
+                    $theirs,
+                ));
+            }
+
+            if ($recipients === []) {
+                Log::warning('No system admin could be emailed about the ZeroTier version mismatch (no admin team, or no verified admins).');
+            }
+
+            $this->state->put(['version_alert' => $mismatch]);
+        } catch (Throwable $e) {
+            Log::error('Checking the ZeroTier versions of the two nodes failed: '.$e->getMessage());
+        }
+    }
+
+    /** @return list<string> verified email addresses of everyone with a current membership of the admin team */
+    protected function systemAdminEmails(): array
+    {
+        $adminTeam = config('wiretier.admin_team');
+
+        if (empty($adminTeam)) {
+            return [];
+        }
+
+        return User::whereIn('id', TeamUser::where('team_id', $adminTeam)->active()->select('user_id'))
+            ->whereNotNull('email_verified_at')
+            ->pluck('email')
+            ->unique()
+            ->values()
+            ->all();
     }
 
     /** Whether the other node holds a more recent promotion than this one. */
