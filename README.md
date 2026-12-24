@@ -67,6 +67,14 @@ A ZeroTier **controller** manages the membership and configuration of networks. 
 - Team admins see their team's logs; system admins see all logs
 - Color-coded action badges by category (auth, team, network, member, controller)
 
+### High Availability (Admin Only)
+
+- Run a second node on standby, with a copy of the controller refreshed every minute and the database every five
+- Switch over to the standby in one step, with the original node taking the role back if the standby can't take over
+- Promote the standby by hand if the primary has failed
+- Warnings when the standby isn't ready: copies stopped, scheduler not running, or a different ZeroTier version (also emailed to system admins)
+- `/up` health check for a load balancer: `200` on the primary, `503` on a standby
+
 ### Authentication & Security
 - Email/password authentication with email verification
 - Two-factor authentication (TOTP) via Laravel Fortify, which team admins can require for their team
@@ -167,7 +175,17 @@ php artisan schedule:work
 
 ### High Availability (Optional)
 
-WireTier can run as a primary and a standby node, with the standby holding a copy of the ZeroTier controller and database that is refreshed every minute and can be promoted from the UI. See [docs/failover.md](docs/failover.md).
+WireTier can run as a pair: the primary runs ZeroTier and serves users, and a standby holds a live copy, ready to take over. The **High Availability** page walks through the setup and shows each command to copy.
+
+- Both machines need Linux with systemd, ZeroTier from the package at the same version, their own MySQL, the same `APP_KEY`, and SSH open in both directions.
+- The scheduler must run on **both** nodes. Besides refreshing data, it sends the copies and starts ZeroTier on the primary after a reboot.
+- After an upgrade, if the page says the root helper is out of date, run this on each node:
+
+```bash
+sudo bash /path/to/wiretier/bin/wiretier-node update
+```
+
+With release-based deploys such as Laravel Forge's, use the path through `current`. The full runbook, including what to do in an emergency, is in [docs/failover.md](docs/failover.md).
 
 ### Configuration
 

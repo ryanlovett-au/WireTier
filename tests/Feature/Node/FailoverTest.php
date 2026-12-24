@@ -1808,3 +1808,11 @@ test('every helper command the app runs is allowed by the root helper and its su
 
     expect($script)->toContain('NOPASSWD: %s remote promote');
 });
+
+test('the sign-in page offers no sign-up or password reset on a standby', function () {
+    useNode(['role' => 'primary', 'generation' => 1]);
+    $this->get('/login')->assertOk()->assertSee('Forgot your password?')->assertSee('Sign up');
+
+    useNode(['role' => 'standby']);
+    $this->get('/login')->assertOk()->assertDontSee('Forgot your password?')->assertDontSee('Sign up');
+});

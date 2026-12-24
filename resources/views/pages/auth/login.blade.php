@@ -1,3 +1,6 @@
+{{-- A standby holds one account and sends no mail, so there is no signing up or resetting a password there. --}}
+@php($onStandby = app(\App\Services\Node\NodeState::class)->isStandby())
+
 <x-layouts::auth :title="__('Log in')">
     <div class="flex flex-col gap-6">
         <x-auth-header :title="__('Log in to your account')" :description="__('Enter your email and password below to log in')" />
@@ -22,7 +25,7 @@
             <flux:callout icon="exclamation-triangle" variant="danger">
                 <flux:callout.text>The switchover could not be confirmed. Check the other node now. For details, sign in here with this node's standby operator account.</flux:callout.text>
             </flux:callout>
-        @elseif (request()->query('node') === 'standby' || app(\App\Services\Node\NodeState::class)->isStandby())
+        @elseif (request()->query('node') === 'standby' || $onStandby)
             <flux:callout icon="pause-circle" variant="warning">
                 <flux:callout.text>This node is on standby. Sign in with its standby operator account.</flux:callout.text>
             </flux:callout>
@@ -55,7 +58,7 @@
                     viewable
                 />
 
-                @if (Route::has('password.request'))
+                @if (Route::has('password.request') && ! $onStandby)
                     <flux:link class="absolute top-0 text-sm end-0" :href="route('password.request')" wire:navigate>
                         {{ __('Forgot your password?') }}
                     </flux:link>
@@ -72,7 +75,7 @@
             </div>
         </form>
 
-        @if (Route::has('register'))
+        @if (Route::has('register') && ! $onStandby)
             <div class="space-x-1 text-sm text-center rtl:space-x-reverse text-zinc-600 dark:text-zinc-400">
                 <span>{{ __('Don\'t have an account?') }}</span>
                 <flux:link :href="route('register')" wire:navigate>{{ __('Sign up') }}</flux:link>

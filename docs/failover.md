@@ -4,7 +4,7 @@ WireTier can run as a pair. The **primary** runs ZeroTier and serves users. The 
 
 Both nodes hold the same ZeroTier controller identity, because network IDs are derived from it. The rule everything here protects is that **ZeroTier runs on only one node at a time**.
 
-> Tested end to end on Ubuntu 26.04 virtual machines (ZeroTier 1.16, MySQL, PHP 8.5): setup, replication, planned switchover, emergency promotion and the return of a failed primary, with real devices passing traffic across each failover and with both nodes running unattended under cron. It has not run on your production hardware. Before relying on it, set up your pair, run the switchover drill below, and repeat it periodically.
+> Tested end to end on Ubuntu 26.04 virtual machines (ZeroTier 1.16, MySQL, PHP 8.5): setup, replication, planned switchover, emergency promotion and the return of a failed primary, with real devices passing traffic across each failover and with both nodes running unattended under cron. On production servers (Laravel Forge), a promotion and a one-click switchover back have been run, on 24 December 2026. An emergency failover has not been tried there. Run the switchover drill below periodically.
 
 ## How it works
 
@@ -129,7 +129,7 @@ The switchover runs in its own process, so closing the page or a web server time
 
 To do it by hand instead, use **Switch to standby** on the primary and then **Promote to primary** on the other node. No controller runs between the two steps.
 
-This was tested with automated tests only, not on real machines, so make the first run a planned one.
+Its first run on production servers left about ten seconds without a controller. The failure paths (the other node refusing, or not answering) have been covered by automated tests only.
 
 ## Emergency failover
 
