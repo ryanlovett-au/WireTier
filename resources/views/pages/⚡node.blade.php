@@ -50,6 +50,10 @@ new #[Title('High Availability')] class extends Component
     #[Locked]
     public string $action_error = '';
 
+    /** Why the other node can't take over, found when the switch dialog opened. */
+    #[Locked]
+    public array $switch_blockers = [];
+
     /**
      * Checked on every request. On the primary this page is for system
      * admins; on a standby it is for that node's own operator account, the
@@ -216,6 +220,57 @@ new #[Title('High Availability')] class extends Component
         $this->signOutTo('promoted');
     }
 
+    // ─── Switch over ─────────────────────────────────────────────────
+
+    public function confirmSwitchOver(NodeManager $nodes): void
+    {
+        if (! $this->state->isPrimary()) {
+            return;
+        }
+
+        $this->reset('password');
+        $this->resetValidation();
+        $this->action_error = '';
+
+        $this->switch_blockers = $nodes->switchBlockers($this->local, $nodes->checkPeer());
+        unset($this->state);
+
+        Flux::modal('switchConfirm')->show();
+    }
+
+    public function switchOver(NodeManager $nodes): void
+    {
+        if (! $this->state->isPrimary()) {
+            return;
+        }
+
+        $this->checkPassword();
+        $this->action_error = '';
+
+        try {
+            $nodes->requestSwitchOver(auth()->user()->email, auth()->id());
+            $result = $nodes->awaitSwitchOver();
+        } catch (NodeException $e) {
+            $result = ['status' => NodeManager::SWITCH_FAILED, 'message' => $e->describe()];
+        }
+
+        // Only while this node is the primary do the signed-in accounts
+        // still apply here.
+        if ($result['status'] === NodeManager::SWITCH_FAILED && $this->state->refresh()->isPrimary()) {
+            $this->action_error = $result['message'];
+            $this->reset('password');
+            unset($this->state, $this->local, $this->snapshot);
+
+            return;
+        }
+
+        $this->signOutTo(match ($result['status']) {
+            NodeManager::SWITCH_DONE => 'switched',
+            NodeManager::SWITCH_RUNNING => 'switching',
+            default => 'unresolved',
+        });
+    }
+
     // ─── Demote ──────────────────────────────────────────────────────
 
     public function confirmDemote(): void
@@ -323,6 +378,20 @@ new #[Title('High Availability')] class extends Component
     $helperOutdated = NodeHelper::outdated($local);
     $localZerotier = $helperReady ? NodeHelper::zerotierVersion($local['zerotier_version'] ?? null) : null;
     $peerZerotier = ($peer['reachable'] ?? false) ? NodeHelper::zerotierVersion($peer['zerotier_version'] ?? null) : null;
+    // How the last switchover went, while that still matters. An unresolved
+    // one settles itself once the other node is seen running as primary.
+    $switch = $state->get('switch') ?? [];
+    $switchNotice = match ($switch['status'] ?? null) {
+        NodeManager::SWITCH_STARTING, NodeManager::SWITCH_RUNNING => app(NodeManager::class)->busy() ? 'running' : 'interrupted',
+        NodeManager::SWITCH_UNRESOLVED => 'unresolved',
+        NodeManager::SWITCH_FAILED => now()->timestamp - (int) $switch['at'] < 3600 ? 'failed' : null,
+        default => null,
+    };
+
+    if ($state->isStandby() && ($peer['reachable'] ?? false) && ($peer['role'] ?? null) === 'primary' && $peer['zerotier_active']) {
+        $switchNotice = null;
+    }
+
     // The other node's scheduler is judged as of the moment it was checked: if
     // this node stopped checking, that says nothing about the other one.
     $schedulerRunning = $state->isStandalone() || $state->schedulerRunning();
@@ -348,6 +417,23 @@ new #[Title('High Availability')] class extends Component
         <flux:callout icon="shield-exclamation" variant="danger" class="mb-6">
             <flux:callout.heading>This node stepped down by itself {{ $this->ago($state->get('fenced.at')) }}</flux:callout.heading>
             <flux:callout.text>{{ $state->get('fenced.reason') }} ZeroTier was stopped here so that only one copy of the controller runs.</flux:callout.text>
+        </flux:callout>
+    @endif
+
+    @if ($switchNotice === 'running')
+        <flux:callout icon="arrow-path" variant="warning" class="mb-6">
+            <flux:callout.heading>A switchover is under way</flux:callout.heading>
+            <flux:callout.text>Reload this page in a moment to see how it went.</flux:callout.text>
+        </flux:callout>
+    @elseif ($switchNotice === 'interrupted')
+        <flux:callout icon="exclamation-triangle" variant="danger" class="mb-6">
+            <flux:callout.heading>The last switchover was cut off before it finished</flux:callout.heading>
+            <flux:callout.text>This node is the {{ $state->role() }}. Check the other node now: exactly one of the two should be the primary with ZeroTier running.</flux:callout.text>
+        </flux:callout>
+    @elseif ($switchNotice)
+        <flux:callout icon="exclamation-triangle" variant="danger" class="mb-6">
+            <flux:callout.heading>{{ $switchNotice === 'unresolved' ? 'The switchover needs your attention' : 'The last switchover did not go through' }}</flux:callout.heading>
+            <flux:callout.text>{{ $switch['message'] }} ({{ $this->ago($switch['at']) }})</flux:callout.text>
         </flux:callout>
     @endif
 
@@ -607,10 +693,21 @@ new #[Title('High Availability')] class extends Component
         @if ($helperReady)
             <flux:card>
                 @if ($state->isPrimary())
+                    @if ($paired)
+                        <div class="flex items-center gap-4">
+                            <div>
+                                <flux:heading>Switch over to the other node</flux:heading>
+                                <flux:subheading>Steps this node down, sends a final copy and promotes <span class="font-mono text-xs">{{ $peerHost }}</span>, all in one go. If it can't take over, this node goes back into service.</flux:subheading>
+                            </div>
+                            <flux:spacer />
+                            <flux:button variant="primary" wire:click="confirmSwitchOver">Switch over</flux:button>
+                        </div>
+                        <flux:separator class="my-6" />
+                    @endif
                     <div class="flex items-center gap-4">
                         <div>
-                            <flux:heading>Switch this node to standby</flux:heading>
-                            <flux:subheading>Stops ZeroTier here, sends the other node a final copy and takes this node out of service. Then promote the other node.</flux:subheading>
+                            <flux:heading>Switch this node to standby only</flux:heading>
+                            <flux:subheading>Stops ZeroTier here, sends the other node a final copy and takes this node out of service. No controller runs until you promote a node yourself.</flux:subheading>
                         </div>
                         <flux:spacer />
                         <flux:button variant="danger" wire:click="confirmDemote">Switch to standby</flux:button>
@@ -720,6 +817,44 @@ new #[Title('High Availability')] class extends Component
         <div class="flex justify-end space-x-2">
             <flux:modal.close><flux:button variant="filled">Cancel</flux:button></flux:modal.close>
             <flux:button variant="primary" wire:click="promote">Promote</flux:button>
+        </div>
+    </flux:modal>
+
+    {{-- ─── Switch over confirmation ───────────────────────────── --}}
+    <flux:modal name="switchConfirm" focusable class="max-w-lg">
+        <flux:heading size="lg">Switch over to the other node?</flux:heading>
+        <flux:subheading class="mt-2 mb-4">
+            <span class="font-mono text-xs">{{ $peerHost }}</span> becomes the primary and this node its standby.
+            For up to a minute nobody can join a network, be authorised or change anything. You will be signed out here; sign in on the other node with your usual account.
+        </flux:subheading>
+
+        @if ($action_error)
+            <flux:callout icon="x-circle" variant="danger" class="mb-4">
+                <flux:callout.heading>The switchover did not go through</flux:callout.heading>
+                <flux:callout.text>{{ $action_error }}</flux:callout.text>
+            </flux:callout>
+        @endif
+
+        @if ($switch_blockers)
+            <flux:callout icon="exclamation-triangle" variant="danger" class="mb-4">
+                <flux:callout.heading>The other node is not ready to take over</flux:callout.heading>
+                <flux:callout.text>
+                    <ul class="list-disc ps-5 space-y-1">
+                        @foreach ($switch_blockers as $blocker)
+                            <li>{{ $blocker }}</li>
+                        @endforeach
+                    </ul>
+                </flux:callout.text>
+            </flux:callout>
+        @else
+            <flux:input wire:model="password" type="password" label="Your password" autocomplete="current-password" viewable class="mb-6" />
+        @endif
+
+        <div class="flex justify-end space-x-2">
+            <flux:modal.close><flux:button variant="filled">Cancel</flux:button></flux:modal.close>
+            @if (! $switch_blockers)
+                <flux:button variant="primary" wire:click="switchOver">Switch over</flux:button>
+            @endif
         </div>
     </flux:modal>
 

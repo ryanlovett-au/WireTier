@@ -10,6 +10,18 @@
             <flux:callout icon="check-circle" variant="success">
                 <flux:callout.text>This node is now the primary. Sign in with your usual account.</flux:callout.text>
             </flux:callout>
+        @elseif (request()->query('node') === 'switched')
+            <flux:callout icon="check-circle" variant="success">
+                <flux:callout.text>The other node is now the primary. Sign in there with your usual account. This node is on standby.</flux:callout.text>
+            </flux:callout>
+        @elseif (request()->query('node') === 'switching')
+            <flux:callout icon="arrow-path" variant="warning">
+                <flux:callout.text>The switchover is still running. In a minute, check that the other node is the primary.</flux:callout.text>
+            </flux:callout>
+        @elseif (request()->query('node') === 'unresolved')
+            <flux:callout icon="exclamation-triangle" variant="danger">
+                <flux:callout.text>The switchover could not be confirmed. Check the other node now. For details, sign in here with this node's standby operator account.</flux:callout.text>
+            </flux:callout>
         @elseif (request()->query('node') === 'standby' || app(\App\Services\Node\NodeState::class)->isStandby())
             <flux:callout icon="pause-circle" variant="warning">
                 <flux:callout.text>This node is on standby. Sign in with its standby operator account.</flux:callout.text>

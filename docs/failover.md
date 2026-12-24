@@ -113,11 +113,23 @@ Point the load balancer's health check at `/up` on each node. Users reach whiche
 
 Use this for maintenance, and as the regular drill. Nothing is lost.
 
-1. On the primary: **High Availability > Switch to standby**. It stops ZeroTier, sends a final copy, and takes the node out of service.
-2. On the other node (sign in with its standby sign-in): **Promote to primary**.
-3. Sign in with your normal account and check a network's member list.
+1. On the primary: **High Availability > Switch over**, and enter your password.
+2. Sign in on the other node with your normal account and check a network's member list.
 
-Between the two steps no controller is running: nobody can join, be authorised or change anything.
+The primary does the rest, in this order:
+
+1. It checks that the other node is ready: reachable, on standby, its scheduler running, and the same ZeroTier version and helper version on both. If not, it says why and changes nothing.
+2. It stops ZeroTier, sends a final copy and steps down.
+3. It asks the other node to promote itself. That node makes its own checks and refuses while ZeroTier runs here.
+4. If the other node answers that it could not, this node checks that ZeroTier is stopped there and takes the role back.
+
+**If no answer comes back**, this node does not guess. It watches the other node for a minute and, if it does not see it running as primary, stays on standby and says so. Check the other node, and promote whichever one should run. Starting ZeroTier on a guess could put two copies of the controller live at once.
+
+The switchover runs in its own process, so closing the page or a web server timeout does not cut it off. From a terminal on the primary, as the web user: `php artisan node:switch-over`.
+
+To do it by hand instead, use **Switch to standby** on the primary and then **Promote to primary** on the other node. No controller runs between the two steps.
+
+This was tested with automated tests only, not on real machines, so make the first run a planned one.
 
 ## Emergency failover
 
@@ -152,7 +164,7 @@ Not copied: `.env`, the application code, and Redis. After a failover users sign
 ## Security notes
 
 - WireTier never runs as root. Root work goes through `/usr/local/sbin/wiretier-node`, which the web user may run only with a fixed list of commands (see `/etc/sudoers.d/wiretier-node`).
-- The nodes talk only over SSH, as a dedicated `wiretier-sync` account whose key is limited to one command. Each node pins the other's SSH host key.
+- The nodes talk only over SSH, as a dedicated `wiretier-sync` account whose key is limited to three requests: report status, receive a copy, and promote itself. A node refuses the last two while it runs ZeroTier, and refuses to promote while the other node does. Each node pins the other's SSH host key.
 - **The standby holds a full copy of every secret**, including the controller identity. Protect it exactly as you protect the primary.
 - The standby sign-in is a single account with no two-factor step. It can promote the node, so treat its password like a root password. `sudo -u www-data php artisan node:init --reset-operator` issues a new one.
 - Promoting and stepping down both ask for the signed-in user's password and are recorded in the audit log (`node.promoted`, `node.demoted`, `node.fenced`).
@@ -167,6 +179,8 @@ Not copied: `.env`, the application code, and Redis. After a failover users sign
 | `wiretier-node set-peer HOST [PORT]` | root | Change the other node's address |
 | `bin/wiretier-node update` (from WireTier's folder) | root | Refresh the root helper after an upgrade |
 | `wiretier-node status` | root | ZeroTier state and the age of the copy held |
+| `php artisan node:switch-over` | web user, on the primary | Hand over to the other node |
+| `php artisan node:promote` | web user, on the standby | Make this node the primary (refuses if the other node can't be reached) |
 | `php artisan node:replicate --dump` | web user | Send a copy now, with a fresh database dump |
 | `php artisan node:watch` | web user | Run the once-a-minute role check now |
 | `php artisan node:init --reset-operator` | web user | New password for the standby sign-in |

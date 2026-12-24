@@ -14,9 +14,9 @@ use InvalidArgumentException;
 class NodeHelper
 {
     /** Must match VERSION in bin/wiretier-node. Raise both when the helper changes. */
-    public const VERSION = 3;
+    public const VERSION = 4;
 
-    private const COMMANDS = ['status', 'peer-status', 'pair-info', 'push', 'activate', 'deactivate', 'zt-start', 'zt-stop'];
+    private const COMMANDS = ['status', 'peer-status', 'pair-info', 'push', 'activate', 'deactivate', 'zt-start', 'zt-stop', 'peer-promote'];
 
     public function installed(): bool
     {

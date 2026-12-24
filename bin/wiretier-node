@@ -15,10 +15,10 @@
 #
 # Run by WireTier through sudo (see /etc/sudoers.d/wiretier-node):
 #   status | peer-status | pair-info | push | activate | deactivate
-#   zt-start | zt-stop
+#   zt-start | zt-stop | peer-promote
 #
 # Run by the other node over SSH, as a forced command:
-#   remote status | remote receive
+#   remote status | remote receive | remote promote
 
 # Several commands pass a small script to "sh -c" or "php -r" in single
 # quotes on purpose, so its variables are expanded there and not here.
@@ -29,7 +29,7 @@ umask 077
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export LC_ALL=C
 
-readonly VERSION=3
+readonly VERSION=4
 readonly ETC=/etc/wiretier
 readonly CONF="$ETC/node.conf"
 readonly INSTALLED=/usr/local/sbin/wiretier-node
@@ -182,6 +182,20 @@ cmd_peer_status() {
     printf '%s\n' "$out"
 }
 
+# Hand over: ask the other node to promote itself, once this one has stepped
+# down. Any failure here means "no answer", not "it did not happen".
+cmd_peer_promote() {
+    load_conf
+
+    local out
+    if zt_active; then
+        die "ZeroTier is still running on this node"
+    fi
+
+    out=$(ssh_peer promote < /dev/null) || die "the other node ($PEER_HOST) did not confirm that it took over"
+    printf '%s\n' "$out"
+}
+
 cmd_push() {
     load_conf
 
@@ -249,9 +263,14 @@ cmd_activate() {
     chmod 600 "$ZT_HOME/identity.secret" "$ZT_HOME/authtoken.secret"
 
     systemctl disable "$ZT_SERVICE" > /dev/null 2>&1 || true
-    systemctl start "$ZT_SERVICE"
+    systemctl start "$ZT_SERVICE" || true
     sleep 2
-    zt_active || die "ZeroTier did not start (see: journalctl -u $ZT_SERVICE)"
+    if ! zt_active; then
+        # systemd may keep retrying. After a failed promotion the other node
+        # may start its own copy, so this one must stay down.
+        systemctl stop "$ZT_SERVICE" || true
+        die "ZeroTier did not start (see: journalctl -u $ZT_SERVICE)"
+    fi
 
     printf '{"activated":true}\n'
 }
@@ -393,12 +412,38 @@ remote_receive() {
     printf '{"received":true}\n'
 }
 
+# The other node has stepped down and asks this one to take over. WireTier
+# here makes the decision, with the same checks as a promotion from its page:
+# it refuses while the other node still runs ZeroTier.
+#
+# Always answers {"promoted":true} or {"promoted":false,"reason":"..."} once
+# the attempt is over, so the other node can tell "no" from "no answer".
+remote_promote() {
+    local home out
+
+    if zt_active; then
+        die "ZeroTier is already running on this node"
+    fi
+
+    home=$(getent passwd "$WEB_USER" | cut -d: -f6)
+    cd /
+    out=$(as_web_user env HOME="$home" php "$APP_DIR/artisan" node:promote --requested-by-peer \
+        < /dev/null 2> /dev/null | tail -n 1 | head -c 2000 || true)
+
+    if [[ $out =~ ^\{\"promoted\":(true|false).*\}$ ]]; then
+        printf '%s\n' "$out"
+    else
+        printf '{"promoted":false,"reason":"WireTier on that node stopped with an error; see its log."}\n'
+    fi
+}
+
 cmd_remote() {
     load_conf
 
     case "${1:-}" in
         status) remote_status ;;
         receive) remote_receive ;;
+        promote) remote_promote ;;
         *) die "that command is not allowed" ;;
     esac
 }
@@ -486,7 +531,8 @@ install_node() {
         printf '# nothing else; the other node may run only "remote".\n'
         printf '%s ALL=(root) NOPASSWD: %s remote status\n' "$SYNC_USER" "$INSTALLED"
         printf '%s ALL=(root) NOPASSWD: %s remote receive\n' "$SYNC_USER" "$INSTALLED"
-        for tool in status peer-status pair-info push activate deactivate zt-start zt-stop; do
+        printf '%s ALL=(root) NOPASSWD: %s remote promote\n' "$SYNC_USER" "$INSTALLED"
+        for tool in status peer-status pair-info push activate deactivate zt-start zt-stop peer-promote; do
             printf '%s ALL=(root) NOPASSWD: %s %s\n' "$WEB_USER" "$INSTALLED" "$tool"
         done
     } > "$sudoers_tmp"
@@ -669,8 +715,9 @@ main() {
         deactivate) cmd_deactivate ;;
         zt-start) cmd_zt_start ;;
         zt-stop) cmd_zt_stop ;;
+        peer-promote) cmd_peer_promote ;;
         remote) cmd_remote "$@" ;;
-        *) die "usage: wiretier-node install|pair|set-peer|update|status|peer-status|pair-info|push|activate|deactivate|zt-start|zt-stop" ;;
+        *) die "usage: wiretier-node install|pair|set-peer|update|status|peer-status|pair-info|push|activate|deactivate|zt-start|zt-stop|peer-promote" ;;
     esac
 }
 

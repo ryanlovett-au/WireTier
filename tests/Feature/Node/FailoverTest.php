@@ -12,6 +12,7 @@ use App\Services\Node\NodeHelper;
 use App\Services\Node\NodeManager;
 use App\Services\Node\NodeState;
 use App\Services\Node\PeerUnreachableException;
+use App\Services\Node\SwitchOverLauncher;
 use Database\Seeders\SecurityTestSeeder;
 use Illuminate\Config\Repository as ConfigRepository;
 use Illuminate\Console\Scheduling\Schedule;
@@ -21,6 +22,7 @@ use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Process;
+use Illuminate\Support\Sleep;
 use Livewire\Livewire;
 use Symfony\Component\HttpKernel\Exception\HttpException;
 
@@ -61,6 +63,7 @@ function fakeHelper(array $replies): void
         // Symfony quotes each argument: 'sudo' '-n' '/path/wiretier-node' 'status'
         "*wiretier-node' '".$command."'" => function () use ($reply, $command) {
             $GLOBALS['wiretierHelperCalls'][] = $command;
+            $reply = $reply instanceof Closure ? $reply() : $reply;
 
             return is_string($reply)
                 ? Process::result(errorOutput: 'wiretier-node: '.$reply, exitCode: 1)
@@ -1436,4 +1439,372 @@ test('the promote dialog has no scheduler warning when it is running', function 
     Livewire::actingAs(User::factory()->create(['email' => 'operator@standby.local']))->test('pages::node')
         ->call('confirmPromote')
         ->assertDontSee('This node has no scheduler running');
+});
+
+// ─── Switching over from the primary ─────────────────────────────────
+
+/**
+ * A stand-in for both machines. It follows ZeroTier on each side and fails
+ * the test at once if both ever run together.
+ */
+class FakePair
+{
+    public bool $here = true;
+
+    public bool $there = false;
+
+    public string $peerRole = 'standby';
+
+    public bool $reachable = true;
+
+    /** What the other node does when asked to promote itself. */
+    public ?Closure $onPromote = null;
+
+    public array $peerOverrides = [];
+
+    public array $localOverrides = [];
+
+    public array $replies = [];
+
+    public function set(string $side, bool $running): void
+    {
+        $this->{$side} = $running;
+
+        expect($this->here && $this->there)->toBeFalse('ZeroTier ran on both nodes at once');
+    }
+
+    public function takeOver(): array
+    {
+        $this->set('there', true);
+        $this->peerRole = 'primary';
+
+        return ['promoted' => true];
+    }
+
+    public function install(): void
+    {
+        fakeHelper($this->replies + [
+            'status' => fn () => $this->localOverrides + ['helper_version' => NodeHelper::VERSION, 'zerotier_active' => $this->here, 'zerotier_enabled' => false, 'zerotier_version' => '1.16.2', 'peer_host' => '10.0.0.2', 'peer_port' => 22, 'snapshot_at' => null],
+            'peer-status' => function () {
+                if (! $this->reachable) {
+                    return 'the other node (10.0.0.2) could not be reached over SSH';
+                }
+
+                $reply = peerReply($this->peerRole, zerotier: $this->there);
+                $reply['node']['scheduler_at'] = now()->timestamp;
+
+                return array_replace_recursive($reply + ['helper_version' => NodeHelper::VERSION], $this->peerOverrides);
+            },
+            'zt-stop' => function () {
+                $this->set('here', false);
+
+                return ['zerotier_active' => false];
+            },
+            'zt-start' => function () {
+                $this->set('here', true);
+
+                return ['zerotier_active' => true];
+            },
+            'push' => ['pushed' => true, 'included_dump' => true],
+            'deactivate' => ['deactivated' => true],
+            'peer-promote' => fn () => ($this->onPromote ?? $this->takeOver(...))(),
+        ]);
+    }
+}
+
+function pairReadyToSwitch(?Closure $configure = null): array
+{
+    Sleep::fake();
+    $node = primaryReadyToStepDown();
+    $pair = new FakePair;
+    $configure && $configure($pair);
+    $pair->install();
+
+    return [$node, $pair, fakeDumper()];
+}
+
+test('a switchover steps this node down with a final copy, then promotes the other one', function () {
+    [$node, $pair, $dumper] = pairReadyToSwitch();
+
+    $result = app(NodeManager::class)->switchOver();
+
+    expect($result['status'])->toBe(NodeManager::SWITCH_DONE);
+    expect($node->refresh()->isStandby())->toBeTrue();
+    expect($pair->there)->toBeTrue();
+    expect($pair->here)->toBeFalse();
+    expect($dumper->calls)->toBe(['dump']);
+    expect(array_values(array_intersect(helperCalls(), ['zt-stop', 'push', 'deactivate', 'peer-promote', 'zt-start'])))
+        ->toBe(['zt-stop', 'push', 'deactivate', 'peer-promote']);
+});
+
+test('a switchover changes nothing when the other node is not ready', function (Closure $configure, string $reason) {
+    [$node, $pair] = pairReadyToSwitch($configure);
+
+    $result = app(NodeManager::class)->switchOver();
+
+    expect($result['status'])->toBe(NodeManager::SWITCH_FAILED);
+    expect($result['message'])->toContain($reason, 'Nothing was changed.');
+    expect($node->refresh()->isPrimary())->toBeTrue();
+    expect($pair->here)->toBeTrue();
+    expect(ranHelper('zt-stop'))->toBeFalse();
+    expect(ranHelper('peer-promote'))->toBeFalse();
+})->with([
+    'unreachable' => [fn (FakePair $pair) => $pair->reachable = false, 'cannot be reached'],
+    'not a standby' => [fn (FakePair $pair) => $pair->peerRole = 'primary', 'not set up as a standby'],
+    'no scheduler' => [fn (FakePair $pair) => $pair->peerOverrides = ['node' => ['scheduler_at' => 1]], 'scheduler is not running'],
+    'different ZeroTier' => [fn (FakePair $pair) => $pair->peerOverrides = ['zerotier_version' => '1.14.0'], 'different ZeroTier versions'],
+    'old helper there' => [fn (FakePair $pair) => $pair->peerOverrides = ['helper_version' => NodeHelper::VERSION - 1], 'helper on the other node is out of date'],
+    'old helper here' => [fn (FakePair $pair) => $pair->localOverrides = ['helper_version' => NodeHelper::VERSION - 1], 'helper on this node is out of date'],
+]);
+
+test('this node takes the role back when the other one says it could not', function () {
+    [$node, $pair] = pairReadyToSwitch(fn (FakePair $pair) => $pair->onPromote = fn () => ['promoted' => false, 'reason' => 'Importing the database dump failed.']);
+
+    $result = app(NodeManager::class)->switchOver();
+
+    expect($result['status'])->toBe(NodeManager::SWITCH_FAILED);
+    expect($result['message'])->toContain('this node is the primary again', 'Importing the database dump failed.');
+    expect($node->refresh()->isPrimary())->toBeTrue();
+    expect($node->generation())->toBe(2);
+    expect($pair->here)->toBeTrue();
+    expect(AuditLog::where('action', 'node.switch_failed')->count())->toBe(1);
+});
+
+test('this node does not take the role back while ZeroTier runs on the other one', function () {
+    [$node, $pair] = pairReadyToSwitch(fn (FakePair $pair) => $pair->onPromote = function () use ($pair) {
+        $pair->set('there', true);
+
+        return ['promoted' => false, 'reason' => 'An unexpected error occurred.'];
+    });
+
+    $result = app(NodeManager::class)->switchOver();
+
+    expect($result['status'])->toBe(NodeManager::SWITCH_UNRESOLVED);
+    expect($node->refresh()->isStandby())->toBeTrue();
+    expect($pair->here)->toBeFalse();
+});
+
+test('no answer is never taken as a no: this node stays stopped', function () {
+    [$node, $pair] = pairReadyToSwitch(fn (FakePair $pair) => $pair->onPromote = function () use ($pair) {
+        $pair->reachable = false;
+
+        return 'the other node (10.0.0.2) did not confirm that it took over';
+    });
+
+    $result = app(NodeManager::class)->switchOver();
+
+    expect($result['status'])->toBe(NodeManager::SWITCH_UNRESOLVED);
+    expect($node->refresh()->isStandby())->toBeTrue();
+    expect($pair->here)->toBeFalse();
+    expect(ranHelper('zt-start'))->toBeFalse();
+});
+
+test('a lost answer is settled by seeing the other node running as primary', function () {
+    [$node, $pair] = pairReadyToSwitch(fn (FakePair $pair) => $pair->onPromote = function () use ($pair) {
+        $pair->takeOver();
+
+        return 'the other node (10.0.0.2) did not confirm that it took over';
+    });
+
+    expect(app(NodeManager::class)->switchOver()['status'])->toBe(NodeManager::SWITCH_DONE);
+    expect($node->refresh()->isStandby())->toBeTrue();
+});
+
+test('a failed final copy leaves this node running as the primary', function () {
+    [$node, $pair] = pairReadyToSwitch(fn (FakePair $pair) => $pair->replies = ['push' => 'sending the copy failed']);
+
+    $result = app(NodeManager::class)->switchOver();
+
+    expect($result['status'])->toBe(NodeManager::SWITCH_FAILED);
+    expect($node->refresh()->isPrimary())->toBeTrue();
+    expect($pair->here)->toBeTrue();
+    expect(ranHelper('peer-promote'))->toBeFalse();
+});
+
+test('a step-down that fails late starts ZeroTier again', function () {
+    [$node, $pair] = pairReadyToSwitch(fn (FakePair $pair) => $pair->replies = ['deactivate' => 'ZeroTier is still running']);
+
+    expect(app(NodeManager::class)->switchOver()['status'])->toBe(NodeManager::SWITCH_FAILED);
+    expect($node->refresh()->isPrimary())->toBeTrue();
+    expect($pair->here)->toBeTrue();
+});
+
+test('a switchover withdrawn before it began does nothing', function () {
+    [$node, $pair] = pairReadyToSwitch();
+    app()->instance(SwitchOverLauncher::class, new class extends SwitchOverLauncher
+    {
+        public function start(): void {}
+    });
+    $nodes = app(NodeManager::class);
+
+    $nodes->requestSwitchOver('admin@example.com');
+    $result = $nodes->awaitSwitchOver(3);
+
+    expect($result['status'])->toBe(NodeManager::SWITCH_FAILED);
+    expect($result['message'])->toContain('did not start in time');
+
+    // The process turns up late.
+    $nodes->switchOver(fromPage: true);
+
+    expect($node->refresh()->isPrimary())->toBeTrue();
+    expect(ranHelper('zt-stop'))->toBeFalse();
+});
+
+test('a standby cannot hand over', function () {
+    $node = useNode(['role' => 'standby']);
+
+    expect(app(NodeManager::class)->switchOver()['status'])->toBe(NodeManager::SWITCH_FAILED);
+    expect(fn () => app(NodeManager::class)->requestSwitchOver('x@example.com'))->toThrow(NodeException::class);
+    expect(helperCalls())->toBe([]);
+});
+
+test('the switchover is launched as a process of its own, detached from the request', function () {
+    Process::fake(['*' => Process::result()]);
+
+    app(SwitchOverLauncher::class)->start();
+
+    Process::assertRan(fn ($process) => array_slice($process->command, 0, 2) === ['setsid', '--fork']
+        && array_slice($process->command, 3) === [base_path('artisan'), 'node:switch-over', '--from-page']
+        && $process->quietly);
+});
+
+test('a launch that fails is reported and leaves nothing pending', function () {
+    $node = useNode(['role' => 'primary', 'generation' => 1]);
+    Process::fake(['*' => Process::result(exitCode: 127)]);
+
+    expect(fn () => app(NodeManager::class)->requestSwitchOver('x@example.com'))->toThrow(NodeException::class, 'could not be started');
+    expect($node->refresh()->get('switch'))->toBeNull();
+});
+
+test('the other node promotes itself on request and answers in JSON', function () {
+    $node = useNode(['role' => 'standby']);
+    receiveSnapshot($node);
+    fakeDumper();
+    fakeHelper(['peer-status' => peerReply('standby'), 'activate' => ['activated' => true]]);
+
+    $this->artisan('node:promote --requested-by-peer')->expectsOutput('{"promoted":true}')->assertSuccessful();
+
+    expect($node->refresh()->isPrimary())->toBeTrue();
+});
+
+test('the other node refuses to promote itself while this one still runs', function () {
+    $node = useNode(['role' => 'standby']);
+    receiveSnapshot($node);
+    fakeDumper();
+    fakeHelper(['peer-status' => peerReply('primary', zerotier: true)]);
+
+    $this->artisan('node:promote --requested-by-peer')->expectsOutputToContain('{"promoted":false,"reason":"The other node is still running')->assertFailed();
+
+    expect($node->refresh()->isStandby())->toBeTrue();
+    expect(ranHelper('activate'))->toBeFalse();
+});
+
+test('a node asked to take over checks again after the import, before it starts ZeroTier', function (array|string $second) {
+    $node = useNode(['role' => 'standby']);
+    receiveSnapshot($node);
+    fakeDumper();
+    $checks = 0;
+    fakeHelper(['peer-status' => function () use (&$checks, $second) {
+        return ++$checks === 1 ? peerReply('standby') : $second;
+    }]);
+
+    $this->artisan('node:promote --requested-by-peer')->assertFailed();
+
+    expect($node->refresh()->isStandby())->toBeTrue();
+    expect(ranHelper('activate'))->toBeFalse();
+})->with([
+    'back in service' => [fn () => peerReply('primary', zerotier: true)],
+    'out of contact' => [fn () => 'could not be reached'],
+]);
+
+test('switching over from the page needs the password, then signs out to the outcome', function () {
+    [$node] = pairReadyToSwitch();
+    app()->instance(SwitchOverLauncher::class, new class extends SwitchOverLauncher
+    {
+        public function start(): void
+        {
+            app(NodeManager::class)->switchOver(fromPage: true);
+        }
+    });
+
+    $page = Livewire::actingAs($admin = systemAdmin())->test('pages::node')->call('confirmSwitchOver');
+
+    $page->set('password', 'wrong')->call('switchOver')->assertHasErrors(['password']);
+    expect($node->refresh()->isPrimary())->toBeTrue();
+
+    $page->set('password', 'password')->call('switchOver')->assertRedirect(route('login', ['node' => 'switched']));
+    expect($node->refresh()->isStandby())->toBeTrue();
+    expect(AuditLog::where('action', 'node.demoted')->latest('created_at')->first())
+        ->user_id->toBe($admin->id)
+        ->details->toMatchArray(['by' => $admin->email]);
+    $this->assertGuest();
+});
+
+test('a switchover that is taken back says why in the dialog and keeps the admin signed in', function () {
+    pairReadyToSwitch(fn (FakePair $pair) => $pair->onPromote = fn () => ['promoted' => false, 'reason' => 'Could not start ZeroTier.']);
+    app()->instance(SwitchOverLauncher::class, new class extends SwitchOverLauncher
+    {
+        public function start(): void
+        {
+            app(NodeManager::class)->switchOver(fromPage: true);
+        }
+    });
+
+    Livewire::actingAs(systemAdmin())->test('pages::node')
+        ->call('confirmSwitchOver')
+        ->set('password', 'password')
+        ->call('switchOver')
+        ->assertNoRedirect()
+        ->assertSee('The switchover did not go through')
+        ->assertSee('Could not start ZeroTier.');
+
+    $this->assertAuthenticated();
+});
+
+test('the dialog lists why the other node is not ready and offers no button', function () {
+    pairReadyToSwitch(fn (FakePair $pair) => $pair->peerOverrides = ['zerotier_version' => '1.14.0']);
+
+    Livewire::actingAs(systemAdmin())->test('pages::node')
+        ->call('confirmSwitchOver')
+        ->assertSee('The other node is not ready to take over')
+        ->assertSee('1.16.2 here, 1.14.0 there')
+        ->assertDontSeeHtml('wire:click="switchOver"');
+});
+
+test('an unresolved switchover is shown on the standby until the other node is seen as primary', function () {
+    $node = useNode(['role' => 'standby', 'operator_email' => 'operator@standby.local', 'switch' => ['status' => 'unresolved', 'message' => 'Check syd01 now.', 'at' => now()->timestamp]]);
+    fakeHelper([]);
+    $operator = User::factory()->create(['email' => 'operator@standby.local']);
+
+    Livewire::actingAs($operator)->test('pages::node')->assertSee('The switchover needs your attention')->assertSee('Check syd01 now.');
+
+    $node->put(['peer' => ['reachable' => true, 'role' => 'primary', 'generation' => 2, 'zerotier_active' => true, 'checked_at' => now()->timestamp, 'error' => null]]);
+
+    Livewire::actingAs($operator)->test('pages::node')->assertDontSee('The switchover needs your attention');
+});
+
+test('a switchover cut off halfway is flagged, one still running is not', function () {
+    $node = useNode(['role' => 'primary', 'generation' => 1, 'switch' => ['status' => 'running', 'message' => '', 'at' => now()->timestamp]]);
+    fakeHelper([]);
+    $admin = systemAdmin();
+
+    Livewire::actingAs($admin)->test('pages::node')->assertSee('The last switchover was cut off');
+
+    $lock = holdOperationLock($node);
+    Livewire::actingAs($admin)->test('pages::node')->assertSee('A switchover is under way')->assertDontSee('was cut off');
+    fclose($lock);
+});
+
+test('every helper command the app runs is allowed by the root helper and its sudo rules', function () {
+    $script = File::get(base_path('bin/wiretier-node'));
+    $commands = (new ReflectionClassConstant(NodeHelper::class, 'COMMANDS'))->getValue();
+
+    preg_match('/for tool in (status [a-z -]+); do/', $script, $match);
+    expect(explode(' ', $match[1] ?? ''))->toEqualCanonicalizing($commands);
+
+    foreach ($commands as $command) {
+        expect($script)->toContain("        {$command}) cmd_");
+    }
+
+    expect($script)->toContain('NOPASSWD: %s remote promote');
 });

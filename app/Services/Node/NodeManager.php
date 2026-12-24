@@ -10,6 +10,7 @@ use App\Providers\NodeServiceProvider;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Mail;
+use Illuminate\Support\Sleep;
 use Throwable;
 
 /**
@@ -21,6 +22,20 @@ use Throwable;
  */
 class NodeManager
 {
+    /** Stages of a switchover, kept in the state under "switch.status". */
+    public const SWITCH_STARTING = 'starting';
+
+    public const SWITCH_RUNNING = 'running';
+
+    /** The other node is the primary. */
+    public const SWITCH_DONE = 'done';
+
+    /** It did not happen, and this node is still (or again) the primary. */
+    public const SWITCH_FAILED = 'failed';
+
+    /** This node stepped down and cannot tell whether the other one took over. */
+    public const SWITCH_UNRESOLVED = 'unresolved';
+
     public function __construct(
         protected NodeState $state,
         protected NodeHelper $helper,
@@ -46,11 +61,11 @@ class NodeManager
     /**
      * Ask the other node what it is doing, and remember the answer.
      *
-     * @return array{reachable: bool, role: ?string, name: ?string, generation: int, promoted_at: ?int, zerotier_active: bool, zerotier_version: ?string, scheduler_at: ?int, checked_at: int, error: ?string}
+     * @return array{reachable: bool, role: ?string, name: ?string, generation: int, promoted_at: ?int, zerotier_active: bool, zerotier_version: ?string, scheduler_at: ?int, helper_version: int, checked_at: int, error: ?string}
      */
     public function checkPeer(): array
     {
-        $peer = ['reachable' => false, 'role' => null, 'name' => null, 'generation' => 0, 'promoted_at' => null, 'zerotier_active' => false, 'zerotier_version' => null, 'scheduler_at' => null, 'checked_at' => now()->timestamp, 'error' => null];
+        $peer = ['reachable' => false, 'role' => null, 'name' => null, 'generation' => 0, 'promoted_at' => null, 'zerotier_active' => false, 'zerotier_version' => null, 'scheduler_at' => null, 'helper_version' => 0, 'checked_at' => now()->timestamp, 'error' => null];
 
         try {
             $reply = $this->helper->run('peer-status', 30);
@@ -65,6 +80,7 @@ class NodeManager
                 'zerotier_active' => (bool) ($reply['zerotier_active'] ?? false),
                 'zerotier_version' => NodeHelper::zerotierVersion($reply['zerotier_version'] ?? null),
                 'scheduler_at' => is_numeric(data_get($reply, 'node.scheduler_at')) ? (int) data_get($reply, 'node.scheduler_at') : null,
+                'helper_version' => (int) ($reply['helper_version'] ?? 0),
             ]);
         } catch (NodeException $e) {
             $peer['error'] = $e->describe();
@@ -190,14 +206,15 @@ class NodeManager
      *
      * @param  bool  $peerConfirmedDown  A person has confirmed the other node is not running.
      * @param  ?string  $by  Who asked, for the audit log.
+     * @param  bool  $handover  The other node has stepped down and is waiting for the answer.
      *
      * @throws PeerUnreachableException when the other node can't be reached and nobody has vouched for it
      * @throws NodeException when promotion is refused or a step fails (the node stays on standby)
      */
-    public function promote(bool $peerConfirmedDown = false, ?string $by = null): void
+    public function promote(bool $peerConfirmedDown = false, ?string $by = null, bool $handover = false): void
     {
         try {
-            $this->exclusively(fn () => $this->becomePrimary($peerConfirmedDown, $by), wait: true);
+            $this->exclusively(fn () => $this->becomePrimary($peerConfirmedDown, $by, $handover), wait: true);
         } catch (NodeException $e) {
             // The person is told on the page; the log keeps the reason too.
             Log::warning('Promotion to primary did not go ahead: '.$e->describe());
@@ -206,7 +223,7 @@ class NodeManager
         }
     }
 
-    protected function becomePrimary(bool $peerConfirmedDown, ?string $by): void
+    protected function becomePrimary(bool $peerConfirmedDown, ?string $by, bool $handover = false): void
     {
         if (! $this->state->refresh()->isStandby()) {
             throw new NodeException('Only a standby node can be promoted.');
@@ -238,6 +255,17 @@ class NodeManager
         if ($useSnapshot) {
             $this->dumper->import($this->state->path('inbox/wiretier.sql.gz'));
             Artisan::call('migrate', ['--database' => NodeServiceProvider::primaryConnection(), '--force' => true]);
+
+            // The import can take a while. If the other node was put back in
+            // service meanwhile, starting ZeroTier here would run two copies.
+            if ($handover) {
+                $peer = $this->checkPeer();
+
+                if (! $peer['reachable'] || $peer['zerotier_active'] || $peer['role'] !== NodeState::STANDBY) {
+                    throw new NodeException('The other node could no longer be confirmed as stopped, so ZeroTier was not started.');
+                }
+            }
+
             $this->helper->run('activate', 180);
         } else {
             // Nothing newer than this node's own data exists: it was the
@@ -255,6 +283,7 @@ class NodeManager
             'last_push' => null,
             'last_push_ok_at' => null,
             'last_dump_at' => 0,
+            'switch' => null,
         ]);
 
         // Still on the standby's settings here, which is where a queue
@@ -295,8 +324,10 @@ class NodeManager
         }
     }
 
-    protected function becomeStandby(bool $withoutFinalCopy, ?string $by): void
+    protected function becomeStandby(bool $withoutFinalCopy, ?string $by, ?string $userId = null): void
     {
+        $userId ??= auth()->id();
+
         if (! $this->state->refresh()->isPrimary()) {
             throw new NodeException('Only the primary node can be switched to standby.');
         }
@@ -309,7 +340,7 @@ class NodeManager
 
         // Recorded before the final dump is taken, so the entry travels to
         // the other node with it and survives there after the switchover.
-        $this->audit('node.demoted', ['by' => $by, 'generation' => $this->state->generation(), 'without_final_copy' => $withoutFinalCopy], auth()->id());
+        $this->audit('node.demoted', ['by' => $by, 'generation' => $this->state->generation(), 'without_final_copy' => $withoutFinalCopy], $userId);
 
         try {
             // ZeroTier is stopped, so this copy is complete: nothing can
@@ -326,7 +357,7 @@ class NodeManager
 
             if (! $withoutFinalCopy || ! $e instanceof NodeException) {
                 $this->helper->run('zt-start', 60);
-                $this->audit('node.demote_aborted', ['by' => $by, 'reason' => $reason], auth()->id());
+                $this->audit('node.demote_aborted', ['by' => $by, 'reason' => $reason], $userId);
 
                 throw new FinalCopyFailedException('The final copy could not be sent to the other node, so nothing was changed. '.$reason);
             }
@@ -338,6 +369,271 @@ class NodeManager
         $this->restartWorkers();
 
         Log::warning('This node was switched to standby.');
+    }
+
+    // ─── Switchover (primary hands over to the standby) ──────────────
+
+    /**
+     * Why the other node is not fit to take over right now, as last checked.
+     * An empty list means the switchover may go ahead.
+     *
+     * @return list<string>
+     */
+    public function switchBlockers(?array $local, ?array $peer): array
+    {
+        if ($local === null || isset($local['error'])) {
+            return ['The root helper on this node is not responding.'];
+        }
+
+        if (! ($peer['reachable'] ?? false)) {
+            return ['The other node cannot be reached.'];
+        }
+
+        if ($peer['role'] !== NodeState::STANDBY) {
+            return ['The other node is not set up as a standby.'];
+        }
+
+        $blockers = [];
+
+        if ($peer['zerotier_active']) {
+            $blockers[] = 'ZeroTier is running on the other node, which should not be the case on a standby.';
+        }
+
+        if (NodeHelper::outdated($local)) {
+            $blockers[] = 'The root helper on this node is out of date.';
+        }
+
+        if (($peer['helper_version'] ?? 0) < NodeHelper::VERSION) {
+            $blockers[] = 'The root helper on the other node is out of date.';
+        }
+
+        if (! NodeState::schedulerSeenBy($peer['scheduler_at'] ?? null, (int) $peer['checked_at'])) {
+            $blockers[] = 'The scheduler is not running on the other node.';
+        }
+
+        $mine = NodeHelper::zerotierVersion($local['zerotier_version'] ?? null);
+        $theirs = $peer['zerotier_version'] ?? null;
+
+        if ($mine === null || $theirs === null) {
+            $blockers[] = 'The ZeroTier version of both nodes could not be read.';
+        } elseif ($mine !== $theirs) {
+            $blockers[] = "The nodes run different ZeroTier versions ({$mine} here, {$theirs} there).";
+        }
+
+        return $blockers;
+    }
+
+    /** Start a switchover in its own process; follow it with awaitSwitchOver(). */
+    public function requestSwitchOver(string $by, ?string $userId = null): void
+    {
+        if (! $this->state->refresh()->isPrimary()) {
+            throw new NodeException('Only the primary node can hand over.');
+        }
+
+        if (in_array($this->state->get('switch.status'), [self::SWITCH_STARTING, self::SWITCH_RUNNING], true) && $this->busy()) {
+            throw new NodeBusyException('A switchover is already under way.');
+        }
+
+        $this->recordSwitch(self::SWITCH_STARTING, 'The switchover is starting.', $by, $userId);
+
+        try {
+            app(SwitchOverLauncher::class)->start();
+        } catch (Throwable $e) {
+            $this->state->put(['switch' => null]);
+
+            throw $e instanceof NodeException ? $e : new NodeException('The switchover could not be started. Nothing was changed.');
+        }
+    }
+
+    /**
+     * Wait for a requested switchover to finish.
+     *
+     * One that has not begun in that time is withdrawn, so it can't surprise
+     * anyone later. One that has begun is never interrupted.
+     *
+     * @return array{status: string, message: string}
+     */
+    public function awaitSwitchOver(int $seconds = 45): array
+    {
+        for ($waited = 0; $waited < $seconds; $waited++) {
+            $switch = $this->state->refresh()->get('switch') ?? [];
+
+            if (! in_array($switch['status'] ?? null, [self::SWITCH_STARTING, self::SWITCH_RUNNING], true)) {
+                break;
+            }
+
+            Sleep::for(1)->second();
+        }
+
+        $switch = $this->state->refresh()->get('switch') ?? [];
+
+        if (($switch['status'] ?? null) === self::SWITCH_STARTING) {
+            return $this->recordSwitch(self::SWITCH_FAILED, 'The switchover did not start in time, probably because a copy was still being sent. Nothing was changed. Try again in a moment.');
+        }
+
+        return [
+            'status' => $switch['status'] ?? self::SWITCH_FAILED,
+            'message' => $switch['message'] ?? 'The outcome of the switchover was not recorded. Check both nodes.',
+        ];
+    }
+
+    /**
+     * Hand the primary role to the other node: step down with a final copy,
+     * have the other node promote itself, and take the role back if it says
+     * it could not.
+     *
+     * @return array{status: string, message: string}
+     */
+    public function switchOver(bool $fromPage = false): array
+    {
+        try {
+            return $this->exclusively(fn () => $this->handOver($fromPage), wait: true);
+        } catch (NodeBusyException $e) {
+            return $this->recordSwitch(self::SWITCH_FAILED, $e->describe().' Nothing was changed.');
+        } catch (Throwable $e) {
+            report($e);
+
+            if ($this->state->refresh()->isPrimary()) {
+                $this->startAgain();
+            }
+
+            return $this->recordSwitch(
+                $this->state->isPrimary() ? self::SWITCH_FAILED : self::SWITCH_UNRESOLVED,
+                'The switchover stopped with an unexpected error; see the log. Check both nodes now.',
+            );
+        }
+    }
+
+    protected function handOver(bool $fromPage): array
+    {
+        $request = $this->state->refresh()->get('switch') ?? [];
+
+        if (! $this->state->isPrimary()) {
+            return ['status' => self::SWITCH_FAILED, 'message' => 'Only the primary node can hand over.'];
+        }
+
+        // Withdrawn while this process was waiting for its turn.
+        if ($fromPage && ($request['status'] ?? null) !== self::SWITCH_STARTING) {
+            return ['status' => self::SWITCH_FAILED, 'message' => 'The request was withdrawn. Nothing was changed.'];
+        }
+
+        $by = $fromPage ? ($request['by'] ?? null) : 'console';
+        $userId = $fromPage ? ($request['user_id'] ?? null) : null;
+
+        $this->recordSwitch(self::SWITCH_RUNNING, 'The switchover is under way.', $by, $userId);
+
+        $local = $this->localStatus();
+        $peer = $this->checkPeer();
+        $name = $peer['name'] ?? $local['peer_host'] ?? 'The other node';
+
+        if ($blockers = $this->switchBlockers($local, $peer)) {
+            return $this->recordSwitch(self::SWITCH_FAILED, implode(' ', $blockers).' Nothing was changed.');
+        }
+
+        try {
+            $this->becomeStandby(false, $by, $userId);
+        } catch (FinalCopyFailedException $e) {
+            return $this->recordSwitch(self::SWITCH_FAILED, $e->describe());
+        } catch (NodeException $e) {
+            // Still the primary, so ZeroTier must be running here.
+            $this->startAgain();
+
+            return $this->recordSwitch(self::SWITCH_FAILED, 'This node could not step down, so it is still the primary. '.$e->describe());
+        }
+
+        // From here no controller runs until one of the nodes starts one.
+        try {
+            $reply = $this->helper->run('peer-promote', 900);
+        } catch (NodeException $e) {
+            $reply = [];
+            Log::warning('No answer from the other node during the switchover: '.$e->describe());
+        }
+
+        if (($reply['promoted'] ?? null) === true) {
+            Log::warning("Switched over: {$name} is now the primary.");
+
+            return $this->recordSwitch(self::SWITCH_DONE, "{$name} is now the primary. This node is on standby.");
+        }
+
+        if (($reply['promoted'] ?? null) === false) {
+            return $this->takeBack($name, is_string($reply['reason'] ?? null) ? $reply['reason'] : 'It gave no reason.', $by);
+        }
+
+        // No answer is not a "no": the other node may still be working on
+        // it. Watch for it to come up, but never start ZeroTier on a guess.
+        for ($attempt = 0; $attempt < 12; $attempt++) {
+            if ($this->hasTakenOver($this->checkPeer())) {
+                return $this->recordSwitch(self::SWITCH_DONE, "{$name} is now the primary. This node is on standby.");
+            }
+
+            Sleep::for(5)->seconds();
+        }
+
+        Log::critical("Switchover unresolved: {$name} did not confirm that it took over, and this node has stepped down.");
+
+        return $this->recordSwitch(self::SWITCH_UNRESOLVED, "{$name} did not confirm that it took over, so this node stayed on standby. Check {$name} now. If it is not running as the primary, promote either node.");
+    }
+
+    /**
+     * The other node said it did not take over. Resume here, but only after
+     * confirming that ZeroTier is not running there.
+     */
+    protected function takeBack(string $name, string $reason, ?string $by): array
+    {
+        Log::warning("{$name} could not take over: {$reason}");
+
+        for ($attempt = 0; $attempt < 3; $attempt++) {
+            if ($attempt > 0) {
+                Sleep::for(5)->seconds();
+            }
+
+            if ($this->hasTakenOver($this->checkPeer())) {
+                return $this->recordSwitch(self::SWITCH_DONE, "{$name} is now the primary. This node is on standby.");
+            }
+
+            try {
+                // Makes its own check that the other node is stopped.
+                $this->becomePrimary(false, $by);
+                $this->audit('node.switch_failed', ['by' => $by, 'reason' => $reason]);
+
+                return $this->recordSwitch(self::SWITCH_FAILED, "{$name} could not take over, so this node is the primary again. {$reason}");
+            } catch (NodeException $e) {
+                $problem = $e->describe();
+            }
+        }
+
+        Log::critical("Switchover unresolved: {$name} could not take over and this node could not resume. {$problem}");
+
+        return $this->recordSwitch(self::SWITCH_UNRESOLVED, "{$name} could not take over ({$reason}) and this node could not resume ({$problem}) Check both nodes now and promote one of them.");
+    }
+
+    protected function hasTakenOver(array $peer): bool
+    {
+        return $peer['reachable'] && $peer['role'] === NodeState::PRIMARY && $peer['zerotier_active'];
+    }
+
+    /** Start ZeroTier on a node that is still the primary; the watchdog retries every minute if this fails. */
+    protected function startAgain(): void
+    {
+        try {
+            $this->helper->run('zt-start', 60);
+        } catch (NodeException $e) {
+            Log::critical('ZeroTier could not be started again on the primary: '.$e->describe());
+        }
+    }
+
+    /** @return array{status: string, message: string} */
+    protected function recordSwitch(string $status, string $message, ?string $by = null, ?string $userId = null): array
+    {
+        $this->state->put(['switch' => [
+            'status' => $status,
+            'message' => $message,
+            'at' => now()->timestamp,
+            'by' => $by,
+            'user_id' => $userId,
+        ]]);
+
+        return ['status' => $status, 'message' => $message];
     }
 
     // ─── Watchdog (every minute) ─────────────────────────────────────
@@ -585,6 +881,16 @@ class NodeManager
         } finally {
             flock($lock, LOCK_UN);
             fclose($lock);
+        }
+    }
+
+    /** Whether a failover operation is running on this node right now. */
+    public function busy(): bool
+    {
+        try {
+            return $this->exclusively(fn () => false);
+        } catch (NodeBusyException) {
+            return true;
         }
     }
 
