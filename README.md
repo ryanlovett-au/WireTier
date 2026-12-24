@@ -165,6 +165,10 @@ For local development, run it in a terminal alongside `php artisan serve`:
 php artisan schedule:work
 ```
 
+### High Availability (Optional)
+
+WireTier can run as a primary and a standby node, with the standby holding a copy of the ZeroTier controller and database that is refreshed every minute and can be promoted from the UI. See [docs/failover.md](docs/failover.md).
+
 ### Configuration
 
 Key `.env` options:
@@ -177,6 +181,7 @@ Key `.env` options:
 | `MAIL_MAILER` | Mailer for invitations and notifications (e.g. `smtp`, `log`) |
 | `WIRETIER_CSP` | Content-Security-Policy mode: `enforce` (default), `report-only` or `off` |
 | `WIRETIER_INVITES_PER_HOUR` | Team invitations one account may send per hour (default `30`, `0` to disable) |
+| `WIRETIER_NODE_DUMP_MINUTES` | How often a primary node sends its standby a database dump (default `5`) |
 
 Additional configuration (team roles, permissions, grace periods) is in `config/wiretier.php`.
 

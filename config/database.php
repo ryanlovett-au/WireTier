@@ -44,6 +44,19 @@ return [
             'transaction_mode' => 'DEFERRED',
         ],
 
+        // Used instead of the main database while this node is on standby
+        // (see App\Providers\NodeServiceProvider).
+        'standby' => [
+            'driver' => 'sqlite',
+            'database' => env('WIRETIER_STANDBY_DATABASE', database_path('standby.sqlite')),
+            'prefix' => '',
+            'foreign_key_constraints' => true,
+            'busy_timeout' => null,
+            'journal_mode' => null,
+            'synchronous' => null,
+            'transaction_mode' => 'DEFERRED',
+        ],
+
         'mysql' => [
             'driver' => 'mysql',
             'url' => env('DB_URL'),

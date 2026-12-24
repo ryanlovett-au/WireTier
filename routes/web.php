@@ -21,4 +21,11 @@ Route::middleware(['auth', 'verified', 'team.two-factor', 'throttle:60,1'])->gro
     Route::livewire('zerotier/peers', 'pages::zerotier.peers')->name('zerotier.peers');
 });
 
+// Failover between a primary and a standby node (docs/failover.md). System
+// admins on the primary; the standby's own operator account on a standby,
+// where this is the only page served. The page itself checks which applies.
+Route::middleware(['auth', 'verified', 'throttle:60,1'])->group(function () {
+    Route::livewire('node', 'pages::node')->name('node.console');
+});
+
 require __DIR__.'/settings.php';

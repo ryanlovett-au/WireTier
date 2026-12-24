@@ -96,6 +96,34 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | Failover Node
+    |--------------------------------------------------------------------------
+    |
+    | Settings for running WireTier as a primary/standby pair (see
+    | docs/failover.md). A node with no state file is "standalone" and none of
+    | this applies.
+    |
+    |   state_path        - where this node keeps its role and status
+    |   helper            - the root helper installed by the setup command
+    |   dump_minutes      - how often the primary dumps its database for the standby
+    |   stale_minutes     - replication older than this is flagged in the UI
+    |   standby_database  - SQLite file used while this node is on standby
+    |
+    */
+    'node' => [
+        'state_path' => env('WIRETIER_NODE_STATE', storage_path('app/node')),
+        'helper' => env('WIRETIER_NODE_HELPER', '/usr/local/sbin/wiretier-node'),
+        'dump_minutes' => (int) env('WIRETIER_NODE_DUMP_MINUTES', 5),
+        'stale_minutes' => (int) env('WIRETIER_NODE_STALE_MINUTES', 10),
+        'standby_database' => env('WIRETIER_STANDBY_DATABASE', database_path('standby.sqlite')),
+        // Seconds a promotion or step-down waits for a copy already under way.
+        'lock_wait' => (int) env('WIRETIER_NODE_LOCK_WAIT', 90),
+        'mysqldump' => env('WIRETIER_MYSQLDUMP', 'mysqldump'),
+        'mysql' => env('WIRETIER_MYSQL', 'mysql'),
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
     | Invitation Limit
     |--------------------------------------------------------------------------
     |

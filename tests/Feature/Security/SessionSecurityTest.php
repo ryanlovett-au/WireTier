@@ -226,3 +226,40 @@ test('the session that changes the password stays signed in', function () {
     $this->get(route('dashboard'))->assertOk();
     $this->assertAuthenticatedAs($user->fresh());
 });
+
+// ─── Livewire's own endpoints ────────────────────────────────────
+
+test('the update endpoint turns away anyone who is not signed in', function () {
+    $this->post(route('livewire.update'), [], ['X-Livewire' => 'true'])->assertRedirect(route('login'));
+    $this->postJson(route('livewire.update'), ['components' => []], ['X-Livewire' => 'true'])->assertUnauthorized();
+});
+
+test('Livewire\'s built-in update endpoint cannot be used to get around the sign-in check', function () {
+    // Livewire always registers this second endpoint, without our sign-in
+    // and rate-limit middleware. It must refuse every request, because the
+    // app's own endpoint is the only one meant to be used.
+    $builtIn = route('default-livewire.update');
+    expect($builtIn)->not->toBe(route('livewire.update'));
+
+    $this->postJson($builtIn, ['components' => []], ['X-Livewire' => 'true'])->assertNotFound();
+
+    // Signed in, with a genuine page snapshot: still refused.
+    $user = User::factory()->create();
+    $this->post(route('login.store'), ['email' => $user->email, 'password' => 'password']);
+    $html = $this->get(route('profile.edit'))->assertOk()->getContent();
+    preg_match('/wire:snapshot="([^"]+)"/', $html, $match);
+
+    $payload = ['components' => [['snapshot' => html_entity_decode($match[1], ENT_QUOTES), 'updates' => ['name' => 'Changed'], 'calls' => [['path' => '', 'method' => 'updateProfileInformation', 'params' => []]]]]];
+
+    $this->postJson($builtIn, $payload, ['X-Livewire' => 'true'])->assertNotFound();
+    expect($user->fresh()->name)->not->toBe('Changed');
+
+    // The same request to the app's own endpoint is what works.
+    $this->postJson(route('livewire.update'), $payload, ['X-Livewire' => 'true'])->assertOk();
+    expect($user->fresh()->name)->toBe('Changed');
+});
+
+test('Livewire\'s file upload endpoints refuse requests that are not signed', function () {
+    $this->post(route('livewire.upload-file'))->assertStatus(401);
+    $this->get(route('livewire.preview-file', ['filename' => 'x.png']))->assertStatus(401);
+});

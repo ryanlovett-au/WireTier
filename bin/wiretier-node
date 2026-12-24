@@ -1,0 +1,614 @@
+#!/usr/bin/env bash
+#
+# wiretier-node - the root half of WireTier's primary/standby failover.
+#
+# WireTier itself never runs as root. Everything that needs root (starting
+# and stopping ZeroTier, reading its identity, copying it to the other node)
+# goes through this script, which accepts a fixed list of commands and no
+# free-form arguments from the web app. See docs/failover.md.
+#
+# Run by an administrator, as root:
+#   install [--peer HOST] [--peer-port N] [--web-user USER] [--app-dir DIR]
+#   pair PAIRING-STRING          set this machine up as the standby
+#   set-peer HOST [PORT]         change the other node's address
+#
+# Run by WireTier through sudo (see /etc/sudoers.d/wiretier-node):
+#   status | peer-status | pair-info | push | activate | deactivate
+#   zt-start | zt-stop
+#
+# Run by the other node over SSH, as a forced command:
+#   remote status | remote receive
+
+# Several commands pass a small script to "sh -c" or "php -r" in single
+# quotes on purpose, so its variables are expanded there and not here.
+# shellcheck disable=SC2016
+
+set -euo pipefail
+umask 077
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C
+
+readonly VERSION=1
+readonly ETC=/etc/wiretier
+readonly CONF="$ETC/node.conf"
+readonly INSTALLED=/usr/local/sbin/wiretier-node
+readonly SUDOERS=/etc/sudoers.d/wiretier-node
+readonly MAX_BUNDLE_BYTES=2147483648
+readonly KEEP_SNAPSHOTS=3
+
+# What is copied from ZeroTier's working directory. identity.* is the
+# controller itself (network IDs are derived from it), controller.d is every
+# network and member, and the rest is this node's own ZeroTier configuration.
+readonly ZT_ITEMS=(identity.secret identity.public authtoken.secret controller.d networks.d moons.d local.conf planet)
+
+die() {
+    printf 'wiretier-node: %s\n' "$*" >&2
+    exit 1
+}
+
+require_root() {
+    [[ $EUID -eq 0 ]] || die "this command must be run as root"
+}
+
+load_conf() {
+    [[ -r "$CONF" ]] || die "failover is not set up on this machine (run the install command first)"
+    # shellcheck source=/dev/null
+    . "$CONF"
+    : "${APP_DIR:?}" "${WEB_USER:?}" "${ZT_HOME:?}" "${ZT_SERVICE:?}" "${SYNC_USER:?}" "${STATE_DIR:?}"
+    PEER_HOST=${PEER_HOST:-}
+    PEER_PORT=${PEER_PORT:-22}
+    NODE_DIR="$APP_DIR/storage/app/node"
+}
+
+bool() {
+    if "$@" > /dev/null 2>&1; then printf true; else printf false; fi
+}
+
+zt_active() {
+    systemctl is-active --quiet "$ZT_SERVICE"
+}
+
+valid_host() {
+    [[ $1 =~ ^[A-Za-z0-9]([A-Za-z0-9.:-]{0,251}[A-Za-z0-9])?$ ]]
+}
+
+valid_port() {
+    [[ $1 =~ ^[0-9]{1,5}$ ]] && ((10#$1 >= 1 && 10#$1 <= 65535))
+}
+
+# Files inside the app's storage directory belong to the web user, so they are
+# read and written AS the web user. Doing it as root would let anyone who
+# controls that directory point a link at a file elsewhere on the system.
+as_web_user() {
+    runuser -u "$WEB_USER" -- "$@"
+}
+
+ssh_peer() {
+    [[ -n "$PEER_HOST" ]] || die "no other node is configured (run: wiretier-node set-peer HOST)"
+
+    # accept-new: the first connection records the peer's host key; a peer
+    # that later presents a different key is refused.
+    ssh -i "$ETC/id_ed25519" -p "$PEER_PORT" \
+        -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=8 \
+        -o ServerAliveInterval=5 -o ServerAliveCountMax=3 \
+        -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$ETC/known_hosts" \
+        -o LogLevel=ERROR \
+        "$SYNC_USER@$PEER_HOST" "$@"
+}
+
+# Let the other node's sync key connect, limited to this script's "remote"
+# command. One key at a time: authorising a new one replaces the old.
+authorize_key() {
+    local key=$1 home group file line
+
+    [[ $key =~ ^ssh-ed25519\ [A-Za-z0-9+/=]{60,120}$ ]] || die "the other node sent an invalid public key"
+
+    home=$(getent passwd "$SYNC_USER" | cut -d: -f6)
+    group=$(id -gn "$SYNC_USER")
+    file="$home/.ssh/authorized_keys"
+    # The request is passed to sudo as an argument, and sudo allows exactly
+    # two values for it (see the sudoers file), so nothing else gets through.
+    line="command=\"sudo -n $INSTALLED remote \\\"\$SSH_ORIGINAL_COMMAND\\\"\",restrict $key wiretier-peer"
+
+    if [[ ! -f "$file" ]] || [[ "$(cat "$file")" != "$line" ]]; then
+        install -d -m 700 -o "$SYNC_USER" -g "$group" "$home/.ssh"
+        printf '%s\n' "$line" > "$file.new"
+        chown "$SYNC_USER:$group" "$file.new"
+        chmod 600 "$file.new"
+        mv -f "$file.new" "$file"
+    fi
+}
+
+own_public_key() {
+    awk '{ print $1 " " $2 }' "$ETC/id_ed25519.pub"
+}
+
+# ─── Commands WireTier runs through sudo ─────────────────────────────────
+
+cmd_status() {
+    load_conf
+
+    local snapshot_at=null
+    if [[ -f "$STATE_DIR/current/.received_at" ]]; then
+        snapshot_at=$(tr -cd '0-9' < "$STATE_DIR/current/.received_at")
+        snapshot_at=${snapshot_at:-null}
+    fi
+
+    printf '{"helper_version":%s,"zerotier_active":%s,"zerotier_enabled":%s,"peer_host":"%s","peer_port":%s,"snapshot_at":%s}\n' \
+        "$VERSION" "$(bool zt_active)" "$(bool systemctl is-enabled --quiet "$ZT_SERVICE")" \
+        "$PEER_HOST" "$PEER_PORT" "$snapshot_at"
+}
+
+cmd_pair_info() {
+    load_conf
+
+    local keyfile host_key=""
+    for keyfile in /etc/ssh/ssh_host_ed25519_key.pub /etc/ssh/ssh_host_ecdsa_key.pub /etc/ssh/ssh_host_rsa_key.pub; do
+        if [[ -r "$keyfile" ]]; then
+            host_key=$(awk '{ print $1 " " $2 }' "$keyfile")
+            break
+        fi
+    done
+    [[ -n "$host_key" ]] || die "could not read this machine's SSH host key"
+
+    printf '{"host_key":"%s","sync_pubkey":"%s"}\n' "$host_key" "$(own_public_key)"
+}
+
+cmd_peer_status() {
+    load_conf
+
+    local out key
+    out=$(ssh_peer status < /dev/null) || die "the other node ($PEER_HOST) could not be reached over SSH"
+
+    # The other node pushes to this one after a switchover, so its key is
+    # authorised here. It arrived over a connection whose host key is pinned.
+    key=$(printf '%s' "$out" | sed -n 's/.*"sync_pubkey":"\(ssh-ed25519 [A-Za-z0-9+\/=]*\)".*/\1/p')
+    if [[ -n "$key" ]]; then
+        authorize_key "$key"
+    fi
+
+    printf '%s\n' "$out"
+}
+
+cmd_push() {
+    load_conf
+
+    local work item included_dump=false
+    work=$(mktemp -d "$STATE_DIR/push.XXXXXX")
+    # shellcheck disable=SC2064
+    trap "rm -rf '$work'" EXIT
+
+    [[ -s "$ZT_HOME/identity.secret" ]] || die "no ZeroTier identity found in $ZT_HOME"
+
+    mkdir "$work/zerotier"
+    for item in "${ZT_ITEMS[@]}"; do
+        if [[ -e "$ZT_HOME/$item" && ! -L "$ZT_HOME/$item" ]]; then
+            cp -a "$ZT_HOME/$item" "$work/zerotier/"
+        fi
+    done
+
+    if [[ -n "$(find "$work/zerotier" ! -type f ! -type d -print -quit)" ]]; then
+        die "the ZeroTier directory contains a link or special file that cannot be copied"
+    fi
+
+    as_web_user cat "$NODE_DIR/status.json" > "$work/meta.json" || die "could not read this node's status file"
+
+    if as_web_user test -f "$NODE_DIR/outbox/wiretier.sql.gz"; then
+        as_web_user cat "$NODE_DIR/outbox/wiretier.sql.gz" > "$work/wiretier.sql.gz"
+        included_dump=true
+    fi
+
+    tar -C "$work" -czf - . | ssh_peer receive > /dev/null || die "sending the copy to $PEER_HOST failed"
+
+    printf '{"pushed":true,"included_dump":%s}\n' "$included_dump"
+}
+
+cmd_activate() {
+    load_conf
+
+    local snapshot="$STATE_DIR/current" item owner existing=()
+
+    [[ -s "$snapshot/zerotier/identity.secret" ]] || die "no copy of the controller has been received yet"
+
+    systemctl stop "$ZT_SERVICE" || true
+
+    # Keep what this machine had, in case the promotion needs undoing by hand.
+    for item in "${ZT_ITEMS[@]}"; do
+        if [[ -e "$ZT_HOME/$item" && ! -L "$ZT_HOME/$item" ]]; then
+            existing+=("$item")
+        fi
+    done
+    if ((${#existing[@]} > 0)); then
+        tar -C "$ZT_HOME" -czf "$STATE_DIR/replaced-$(date +%Y%m%d%H%M%S).tgz" "${existing[@]}"
+        # shellcheck disable=SC2012
+        ls -1t "$STATE_DIR"/replaced-*.tgz | tail -n +6 | xargs -r rm -f
+    fi
+
+    owner=$(stat -c '%U:%G' "$ZT_HOME")
+    for item in "${ZT_ITEMS[@]}"; do
+        if [[ ! -L "$ZT_HOME/$item" ]]; then
+            rm -rf "${ZT_HOME:?}/$item"
+        fi
+        if [[ -e "$snapshot/zerotier/$item" ]]; then
+            cp -a "$snapshot/zerotier/$item" "$ZT_HOME/"
+            chown -R "$owner" "$ZT_HOME/$item"
+        fi
+    done
+    chmod 600 "$ZT_HOME/identity.secret" "$ZT_HOME/authtoken.secret"
+
+    systemctl disable "$ZT_SERVICE" > /dev/null 2>&1 || true
+    systemctl start "$ZT_SERVICE"
+    sleep 2
+    zt_active || die "ZeroTier did not start (see: journalctl -u $ZT_SERVICE)"
+
+    printf '{"activated":true}\n'
+}
+
+cmd_deactivate() {
+    load_conf
+
+    systemctl stop "$ZT_SERVICE"
+    systemctl disable "$ZT_SERVICE" > /dev/null 2>&1 || true
+    if zt_active; then
+        die "ZeroTier is still running"
+    fi
+
+    printf '{"deactivated":true}\n'
+}
+
+cmd_zt_start() {
+    load_conf
+    systemctl start "$ZT_SERVICE"
+    printf '{"zerotier_active":%s}\n' "$(bool zt_active)"
+}
+
+cmd_zt_stop() {
+    load_conf
+    systemctl stop "$ZT_SERVICE"
+    printf '{"zerotier_active":%s}\n' "$(bool zt_active)"
+}
+
+# ─── Requests from the other node (SSH forced command) ───────────────────
+
+remote_status() {
+    local node=null raw
+
+    # The role file belongs to the web user, so it is passed through only if
+    # it is a small, flat JSON object. The values measured here as root come
+    # after it, so they win if the file tries to override them.
+    raw=$(as_web_user cat "$NODE_DIR/status.json" 2> /dev/null | head -c 4096 | tr -d '\n\r' || true)
+    if [[ $raw =~ ^\{[^{}]*\}$ ]]; then
+        node=$raw
+    fi
+
+    printf '{"node":%s,"helper_version":%s,"zerotier_active":%s,"sync_pubkey":"%s"}\n' \
+        "$node" "$VERSION" "$(bool zt_active)" "$(own_public_key)"
+}
+
+remote_receive() {
+    # Only a standby accepts a copy. A node running ZeroTier is the primary,
+    # and nothing may overwrite what it holds.
+    if zt_active; then
+        die "this node is running ZeroTier and will not accept a copy"
+    fi
+
+    local incoming bundle new line name i
+    incoming=$(mktemp -d "$STATE_DIR/incoming.XXXXXX")
+    # shellcheck disable=SC2064
+    trap "rm -rf '$incoming'" EXIT
+    bundle="$incoming/bundle.tgz"
+    new="$incoming/snapshot"
+
+    head -c "$MAX_BUNDLE_BYTES" > "$bundle"
+
+    # Check what the archive holds before extracting any of it: plain files
+    # and directories only, in the expected layout, nothing outside it.
+    tar -tvzf "$bundle" > "$incoming/listing" 2> /dev/null || die "the copy is not a readable archive"
+    tar -tzf "$bundle" > "$incoming/names" 2> /dev/null || die "the copy is not a readable archive"
+
+    while IFS= read -r line; do
+        [[ ${line:0:1} == - || ${line:0:1} == d ]] || die "the copy contains a link or special file"
+    done < "$incoming/listing"
+
+    while IFS= read -r name; do
+        [[ $name != *..* ]] || die "the copy contains an unsafe path"
+        if ! [[ $name =~ ^\./?$ || $name =~ ^\./(meta\.json|wiretier\.sql\.gz)$ || $name =~ ^\./zerotier(/[A-Za-z0-9._-]+)*/?$ ]]; then
+            die "the copy contains an unexpected file: $name"
+        fi
+    done < "$incoming/names"
+
+    mkdir "$new"
+    tar -xzf "$bundle" -C "$new" --no-same-owner --no-same-permissions
+    rm -f "$bundle"
+    chmod -R go-rwx "$new"
+
+    [[ -s "$new/meta.json" ]] || die "the copy has no status file"
+    [[ -s "$new/zerotier/identity.public" && -s "$new/zerotier/authtoken.secret" ]] || die "the copy is missing ZeroTier files"
+    grep -Eq '^[0-9a-f]{10}:0:[0-9a-f]+:[0-9a-f]+$' "$new/zerotier/identity.secret" 2> /dev/null \
+        || die "the copy does not contain a valid ZeroTier identity"
+
+    # ZeroTier loses data if it starts on corrupt JSON, so every file is
+    # parsed before this copy is allowed to replace the last good one.
+    php -n -r '
+        $bad = 0;
+        $files = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($argv[1], FilesystemIterator::SKIP_DOTS));
+        foreach ($files as $file) {
+            if ($file->isFile() && substr($file->getFilename(), -5) === ".json") {
+                json_decode((string) file_get_contents($file->getPathname()));
+                if (json_last_error() !== JSON_ERROR_NONE) {
+                    fwrite(STDERR, "invalid JSON: ".$file->getPathname()."\n");
+                    $bad = 1;
+                }
+            }
+        }
+        exit($bad);
+    ' "$new" || die "the copy contains a file that is not valid JSON"
+
+    # A push without a database dump keeps the most recent one. It is linked,
+    # not copied, so a large dump costs nothing on the pushes in between.
+    local new_dump=true
+    if [[ ! -f "$new/wiretier.sql.gz" ]]; then
+        new_dump=false
+        if [[ -f "$STATE_DIR/current/wiretier.sql.gz" ]]; then
+            ln "$STATE_DIR/current/wiretier.sql.gz" "$new/wiretier.sql.gz"
+        fi
+    fi
+
+    date +%s > "$new/.received_at"
+
+    rm -rf "$STATE_DIR/previous.$KEEP_SNAPSHOTS"
+    for ((i = KEEP_SNAPSHOTS - 1; i >= 1; i--)); do
+        if [[ -d "$STATE_DIR/previous.$i" ]]; then
+            mv "$STATE_DIR/previous.$i" "$STATE_DIR/previous.$((i + 1))"
+        fi
+    done
+    if [[ -d "$STATE_DIR/current" ]]; then
+        mv "$STATE_DIR/current" "$STATE_DIR/previous.1"
+    fi
+    mv "$new" "$STATE_DIR/current"
+
+    # Hand WireTier what it needs for a promotion: the status that came with
+    # the copy, and the database dump to import.
+    as_web_user mkdir -p "$NODE_DIR/inbox"
+    as_web_user sh -c 'umask 077; cat > "$1"' sh "$NODE_DIR/inbox/meta.json" < "$STATE_DIR/current/meta.json"
+    # The dump is handed over only when a new one arrived (or none is there
+    # yet), so its age in the inbox is the age of the data in it.
+    if [[ -f "$STATE_DIR/current/wiretier.sql.gz" ]] && { $new_dump || ! as_web_user test -f "$NODE_DIR/inbox/wiretier.sql.gz"; }; then
+        as_web_user sh -c 'umask 077; cat > "$1.new" && mv -f "$1.new" "$1"' sh "$NODE_DIR/inbox/wiretier.sql.gz" < "$STATE_DIR/current/wiretier.sql.gz"
+    fi
+    as_web_user sh -c 'umask 077; cat > "$1"' sh "$NODE_DIR/inbox/received_at" < "$STATE_DIR/current/.received_at"
+
+    printf '{"received":true}\n'
+}
+
+cmd_remote() {
+    load_conf
+
+    case "${1:-}" in
+        status) remote_status ;;
+        receive) remote_receive ;;
+        *) die "that command is not allowed" ;;
+    esac
+}
+
+# ─── Setup, run by an administrator as root ──────────────────────────────
+
+write_conf() {
+    install -d -m 700 "$ETC"
+    {
+        printf '# Written by wiretier-node. Only root may change this file: it decides\n'
+        printf '# which machine receives a copy of the ZeroTier controller identity.\n'
+        printf 'APP_DIR=%q\n' "$APP_DIR"
+        printf 'WEB_USER=%q\n' "$WEB_USER"
+        printf 'ZT_HOME=%q\n' "$ZT_HOME"
+        printf 'ZT_SERVICE=%q\n' "$ZT_SERVICE"
+        printf 'SYNC_USER=%q\n' "$SYNC_USER"
+        printf 'STATE_DIR=%q\n' "$STATE_DIR"
+        printf 'PEER_HOST=%q\n' "$PEER_HOST"
+        printf 'PEER_PORT=%q\n' "$PEER_PORT"
+    } > "$CONF.new"
+    chmod 600 "$CONF.new"
+    mv -f "$CONF.new" "$CONF"
+}
+
+# Shared by "install" (primary) and "pair" (standby). Expects APP_DIR,
+# WEB_USER, PEER_HOST and PEER_PORT to be set; safe to run again.
+install_node() {
+    local role=$1 key_check=${2:-} self tool group sudoers_tmp init_args
+
+    for tool in systemctl ssh ssh-keygen tar php sudo visudo useradd runuser getent; do
+        command -v "$tool" > /dev/null || die "required command not found: $tool"
+    done
+
+    ZT_HOME=${ZT_HOME:-/var/lib/zerotier-one}
+    ZT_SERVICE=${ZT_SERVICE:-zerotier-one}
+    SYNC_USER=wiretier-sync
+    STATE_DIR=/var/lib/wiretier-node
+
+    [[ -f "$APP_DIR/artisan" ]] || die "$APP_DIR is not a WireTier installation (use --app-dir)"
+    [[ -d "$ZT_HOME" ]] || die "ZeroTier is not installed here ($ZT_HOME not found)"
+    id -u "$WEB_USER" > /dev/null 2>&1 || die "no such user: $WEB_USER (use --web-user)"
+    [[ "$WEB_USER" != root ]] || die "WireTier must not run as root (use --web-user)"
+
+    # Ask WireTier first, before anything on this machine is changed: it
+    # refuses if this machine already has the other role, or (for a standby)
+    # if its APP_KEY differs from the primary's. Pasting the standby's
+    # command on a live primary therefore changes nothing at all.
+    init_args=(node:init "--role=$role")
+    if [[ -n "$key_check" ]]; then
+        init_args+=("--key-check=$key_check")
+    fi
+    runuser -u "$WEB_USER" -- php "$APP_DIR/artisan" "${init_args[@]}" --check \
+        || die "nothing was changed on this machine (see the message above)"
+
+    write_conf
+    install -d -m 700 "$STATE_DIR"
+
+    self=$(readlink -f "${BASH_SOURCE[0]}")
+    if [[ "$self" != "$INSTALLED" ]]; then
+        install -m 750 -o root -g root "$self" "$INSTALLED"
+    fi
+
+    # The account the other node connects as. It can do one thing: run this
+    # script's "remote" command.
+    if ! id -u "$SYNC_USER" > /dev/null 2>&1; then
+        useradd --system --create-home --home-dir /var/lib/wiretier-sync --shell /bin/sh "$SYNC_USER"
+    fi
+    usermod -p '*' "$SYNC_USER"
+    chmod 700 "$(getent passwd "$SYNC_USER" | cut -d: -f6)"
+
+    if [[ ! -f "$ETC/id_ed25519" ]]; then
+        ssh-keygen -q -t ed25519 -N '' -C "wiretier-node@$(hostname)" -f "$ETC/id_ed25519"
+    fi
+
+    sudoers_tmp=$(mktemp)
+    {
+        printf '# Written by wiretier-node. WireTier may run these commands as root, and\n'
+        printf '# nothing else; the other node may run only "remote".\n'
+        printf '%s ALL=(root) NOPASSWD: %s remote status\n' "$SYNC_USER" "$INSTALLED"
+        printf '%s ALL=(root) NOPASSWD: %s remote receive\n' "$SYNC_USER" "$INSTALLED"
+        for tool in status peer-status pair-info push activate deactivate zt-start zt-stop; do
+            printf '%s ALL=(root) NOPASSWD: %s %s\n' "$WEB_USER" "$INSTALLED" "$tool"
+        done
+    } > "$sudoers_tmp"
+    visudo -cf "$sudoers_tmp" > /dev/null || die "the generated sudoers file did not validate"
+    install -m 440 -o root -g root "$sudoers_tmp" "$SUDOERS"
+    rm -f "$sudoers_tmp"
+
+    group=$(id -gn "$WEB_USER")
+    install -d -m 700 -o "$WEB_USER" -g "$group" "$APP_DIR/storage/app/node"
+
+    runuser -u "$WEB_USER" -- php "$APP_DIR/artisan" "${init_args[@]}" \
+        || die "WireTier could not initialise this node (see the message above)"
+
+    # From now on only WireTier starts ZeroTier, after checking its role. If
+    # the service started by itself at boot, an old primary that came back
+    # would run a second copy of the same controller.
+    systemctl disable "$ZT_SERVICE" > /dev/null 2>&1 || true
+    if [[ "$role" == standby ]]; then
+        systemctl stop "$ZT_SERVICE" || true
+    fi
+}
+
+default_app_dir() {
+    local self
+    self=$(readlink -f "${BASH_SOURCE[0]}")
+    dirname "$(dirname "$self")"
+}
+
+cmd_install() {
+    require_root
+
+    APP_DIR=$(default_app_dir)
+    WEB_USER=""
+    PEER_HOST=""
+    PEER_PORT=22
+
+    while (($# > 0)); do
+        case "$1" in
+            --peer) PEER_HOST=${2:?--peer needs a host}; shift 2 ;;
+            --peer-port) PEER_PORT=${2:?--peer-port needs a number}; shift 2 ;;
+            --web-user) WEB_USER=${2:?--web-user needs a user}; shift 2 ;;
+            --app-dir) APP_DIR=${2:?--app-dir needs a directory}; shift 2 ;;
+            *) die "unknown option: $1" ;;
+        esac
+    done
+
+    if [[ -n "$PEER_HOST" ]]; then
+        valid_host "$PEER_HOST" || die "invalid host: $PEER_HOST"
+    fi
+    valid_port "$PEER_PORT" || die "invalid port: $PEER_PORT"
+    [[ -d "$APP_DIR/storage" ]] || die "$APP_DIR is not a WireTier installation (use --app-dir)"
+    WEB_USER=${WEB_USER:-$(stat -c %U "$APP_DIR/storage")}
+
+    install_node primary
+
+    printf '\nThis machine is now the primary node.\n'
+    if [[ -n "$PEER_HOST" ]]; then
+        printf 'Open High Availability in WireTier to get the command for %s.\n' "$PEER_HOST"
+    else
+        printf 'No other node is set yet. Run: wiretier-node set-peer HOST\n'
+    fi
+}
+
+cmd_pair() {
+    require_root
+
+    local blob=${1:-} decoded key value host="" port="" pubkey="" hostkey="" key_check="" name
+
+    [[ -n "$blob" ]] || die "usage: wiretier-node pair PAIRING-STRING"
+    [[ $blob =~ ^[A-Za-z0-9+/=]+$ ]] || die "that is not a pairing string"
+    decoded=$(printf '%s' "$blob" | base64 -d 2> /dev/null) || die "that is not a pairing string"
+
+    while IFS='=' read -r key value; do
+        case "$key" in
+            HOST) host=$value ;;
+            PORT) port=$value ;;
+            PUBKEY) pubkey=$value ;;
+            HOSTKEY) hostkey=$value ;;
+            KEYCHECK) key_check=$value ;;
+        esac
+    done <<< "$decoded"
+
+    valid_host "$host" || die "the pairing string has an invalid host"
+    valid_port "$port" || die "the pairing string has an invalid port"
+    [[ $pubkey =~ ^ssh-ed25519\ [A-Za-z0-9+/=]{60,120}$ ]] || die "the pairing string has an invalid public key"
+    [[ $hostkey =~ ^(ssh-ed25519|ecdsa-sha2-nistp256|ssh-rsa)\ [A-Za-z0-9+/=]{60,800}$ ]] || die "the pairing string has an invalid host key"
+    [[ $key_check =~ ^[a-f0-9]{64}$ ]] || die "the pairing string is incomplete"
+
+    APP_DIR=$(default_app_dir)
+    [[ -d "$APP_DIR/storage" ]] || die "$APP_DIR is not a WireTier installation"
+    WEB_USER=$(stat -c %U "$APP_DIR/storage")
+    PEER_HOST=$host
+    PEER_PORT=$port
+
+    install_node standby "$key_check"
+
+    # Pin the primary's SSH host key and let its sync key connect.
+    if [[ "$port" == 22 ]]; then name=$host; else name="[$host]:$port"; fi
+    printf '%s %s\n' "$name" "$hostkey" > "$ETC/known_hosts"
+    chmod 600 "$ETC/known_hosts"
+    authorize_key "$pubkey"
+
+    printf '\nThis machine is now the standby for %s.\n' "$host"
+    printf 'On the primary, open High Availability and click "Check other node" to finish.\n'
+}
+
+cmd_set_peer() {
+    require_root
+    load_conf
+
+    PEER_HOST=${1:?usage: wiretier-node set-peer HOST [PORT]}
+    PEER_PORT=${2:-22}
+    valid_host "$PEER_HOST" || die "invalid host: $PEER_HOST"
+    valid_port "$PEER_PORT" || die "invalid port: $PEER_PORT"
+
+    write_conf
+    # A different machine has a different host key; record it afresh.
+    rm -f "$ETC/known_hosts"
+
+    printf 'The other node is now %s (port %s).\n' "$PEER_HOST" "$PEER_PORT"
+}
+
+main() {
+    local command=${1:-}
+    shift || true
+
+    case "$command" in
+        install) cmd_install "$@" ;;
+        pair) cmd_pair "$@" ;;
+        set-peer) cmd_set_peer "$@" ;;
+        status) cmd_status ;;
+        peer-status) cmd_peer_status ;;
+        pair-info) cmd_pair_info ;;
+        push) cmd_push ;;
+        activate) cmd_activate ;;
+        deactivate) cmd_deactivate ;;
+        zt-start) cmd_zt_start ;;
+        zt-stop) cmd_zt_stop ;;
+        remote) cmd_remote "$@" ;;
+        *) die "usage: wiretier-node install|pair|set-peer|status|peer-status|pair-info|push|activate|deactivate|zt-start|zt-stop" ;;
+    esac
+}
+
+main "$@"

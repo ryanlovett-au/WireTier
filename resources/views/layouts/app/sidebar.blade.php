@@ -10,7 +10,10 @@
                 <flux:sidebar.collapse class="lg:hidden" />
             </flux:sidebar.header>
 
+            @php $nodeState = app(\App\Services\Node\NodeState::class); @endphp
             <flux:sidebar.nav>
+                {{-- A standby node serves nothing but the failover page. --}}
+                @if (! $nodeState->isStandby())
                 <flux:sidebar.group :heading="__('Platform')" class="grid">
                     <flux:sidebar.item icon="home" :href="route('dashboard')" :current="request()->routeIs('dashboard')" wire:navigate>
                         {{ __('Dashboard') }}
@@ -31,6 +34,15 @@
                     <x-zerotier-status />
                     @endif
                 </flux:sidebar.group>
+                @endif
+
+                @if ($nodeState->isStandby() || auth()->user()->isAdmin())
+                <flux:sidebar.group :heading="__('System')" class="grid">
+                    <flux:sidebar.item icon="server-stack" :href="route('node.console')" :current="request()->routeIs('node.console')" wire:navigate>
+                        {{ __('High Availability') }}
+                    </flux:sidebar.item>
+                </flux:sidebar.group>
+                @endif
             </flux:sidebar.nav>
 
             <flux:spacer />

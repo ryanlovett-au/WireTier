@@ -5,6 +5,17 @@
         <!-- Session Status -->
         <x-auth-session-status class="text-center" :status="session('status')" />
 
+        {{-- After a failover role change the accounts live in a different database. --}}
+        @if (request()->query('node') === 'promoted')
+            <flux:callout icon="check-circle" variant="success">
+                <flux:callout.text>This node is now the primary. Sign in with your usual account.</flux:callout.text>
+            </flux:callout>
+        @elseif (request()->query('node') === 'standby' || app(\App\Services\Node\NodeState::class)->isStandby())
+            <flux:callout icon="pause-circle" variant="warning">
+                <flux:callout.text>This node is on standby. Sign in with its standby operator account.</flux:callout.text>
+            </flux:callout>
+        @endif
+
         <form method="POST" action="{{ route('login.store') }}" class="flex flex-col gap-6">
             @csrf
 

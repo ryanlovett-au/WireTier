@@ -1,0 +1,155 @@
+<?php
+
+namespace App\Services\Node;
+
+use RuntimeException;
+
+/**
+ * This node's failover role and status, kept in a small JSON file.
+ *
+ * It lives in a file, not the database, because the role decides which
+ * database the app opens: the main one as primary, SQLite on standby.
+ *
+ *  - standalone: failover is not set up; WireTier behaves as it always has
+ *  - primary:    this node runs ZeroTier and serves users
+ *  - standby:    this node holds a copy and stays idle until promoted
+ */
+class NodeState
+{
+    public const STANDALONE = 'standalone';
+
+    public const PRIMARY = 'primary';
+
+    public const STANDBY = 'standby';
+
+    /** Fields the other node is shown when it asks for this node's status. */
+    private const PUBLIC_FIELDS = ['role', 'name', 'generation', 'promoted_at'];
+
+    protected ?array $data = null;
+
+    public function __construct(protected string $directory) {}
+
+    public function directory(): string
+    {
+        return $this->directory;
+    }
+
+    public function path(string $file = 'state.json'): string
+    {
+        return $this->directory.DIRECTORY_SEPARATOR.$file;
+    }
+
+    public function all(): array
+    {
+        return $this->data ??= $this->read();
+    }
+
+    public function get(string $key, mixed $default = null): mixed
+    {
+        return data_get($this->all(), $key, $default);
+    }
+
+    public function role(): string
+    {
+        return $this->get('role', self::STANDALONE);
+    }
+
+    public function isStandalone(): bool
+    {
+        return $this->role() === self::STANDALONE;
+    }
+
+    public function isPrimary(): bool
+    {
+        return $this->role() === self::PRIMARY;
+    }
+
+    public function isStandby(): bool
+    {
+        return $this->role() === self::STANDBY;
+    }
+
+    /**
+     * Counts promotions across the pair. Whichever node holds the higher
+     * number was promoted most recently and wins if both claim to be primary.
+     */
+    public function generation(): int
+    {
+        return (int) $this->get('generation', 0);
+    }
+
+    /**
+     * Merge values into the state and write it out.
+     *
+     * The file is re-read and rewritten under a lock, so two writers (say a
+     * status check and a role change finishing at the same moment) can't
+     * overwrite each other: only the keys passed here are changed.
+     */
+    public function put(array $values): void
+    {
+        if (! is_dir($this->directory)) {
+            mkdir($this->directory, 0700, true);
+        }
+
+        $lock = fopen($this->path('state.lock'), 'c');
+        flock($lock, LOCK_EX);
+
+        try {
+            $data = array_replace($this->refresh()->all(), $values);
+
+            if (! in_array($data['role'] ?? null, [self::PRIMARY, self::STANDBY], true)) {
+                throw new RuntimeException('A node state needs a role of primary or standby.');
+            }
+
+            $this->write('state.json', $data, 0600);
+            // What the other node may read when it checks on this one.
+            $this->write('status.json', array_intersect_key($data, array_flip(self::PUBLIC_FIELDS)), 0644);
+
+            $this->data = $data;
+        } finally {
+            flock($lock, LOCK_UN);
+            fclose($lock);
+        }
+    }
+
+    /** Forget the copy read earlier in this request. */
+    public function refresh(): static
+    {
+        $this->data = null;
+
+        return $this;
+    }
+
+    /**
+     * A missing file means failover isn't set up. A file that can't be read
+     * is an error, never "standalone": guessing would let a standby open the
+     * main database and tell the load balancer it is healthy.
+     */
+    protected function read(): array
+    {
+        $path = $this->path();
+
+        if (! file_exists($path)) {
+            return [];
+        }
+
+        $data = json_decode((string) file_get_contents($path), true);
+
+        if (! is_array($data) || ! in_array($data['role'] ?? null, [self::PRIMARY, self::STANDBY], true)) {
+            throw new RuntimeException("The node state file at {$path} is unreadable.");
+        }
+
+        return $data;
+    }
+
+    /** Write via a temporary file and rename, so a reader never sees half a file. */
+    protected function write(string $file, array $data, int $mode): void
+    {
+        $path = $this->path($file);
+        $temporary = $path.'.'.bin2hex(random_bytes(4)).'.tmp';
+
+        file_put_contents($temporary, json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES)."\n", LOCK_EX);
+        chmod($temporary, $mode);
+        rename($temporary, $path);
+    }
+}

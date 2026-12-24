@@ -1,0 +1,143 @@
+# Failover: primary and standby nodes
+
+WireTier can run as a pair. The **primary** runs ZeroTier and serves users. The **standby** holds a copy that is refreshed every minute and stays idle until you promote it.
+
+Both nodes hold the same ZeroTier controller identity, because network IDs are derived from it. The rule everything here protects is that **ZeroTier runs on only one node at a time**.
+
+> Tested end to end on Ubuntu 26.04 virtual machines (ZeroTier 1.16, MySQL, PHP 8.5): setup, replication, planned switchover, emergency promotion and the return of a failed primary, with real devices passing traffic across each failover and with both nodes running unattended under cron. It has not run on your production hardware. Before relying on it, set up your pair, run the switchover drill below, and repeat it periodically.
+
+## How it works
+
+| | Primary | Standby |
+|---|---|---|
+| ZeroTier service | Running | Stopped |
+| Database | MySQL | Local SQLite (holds one sign-in, nothing else) |
+| Serves | The whole app | Sign-in and the High Availability page only |
+| `/up` health check | `200 OK` | `503 STANDBY` |
+
+- **Every minute** the primary sends the standby its ZeroTier working files (identity, auth token, networks and members).
+- **Every 5 minutes** (`WIRETIER_NODE_DUMP_MINUTES`) it also sends a `mysqldump` of the WireTier database.
+- The standby checks each copy before keeping it: expected files only, a valid identity, and every JSON file parses. A bad copy is rejected and the last good one is kept, along with the three before it.
+- **Promotion** imports the latest dump into the standby's MySQL, installs the ZeroTier files, starts ZeroTier and switches the app to MySQL.
+- ZeroTier is disabled from starting at boot on both nodes. WireTier starts it, once a minute, only on the node whose role is primary.
+
+Devices find the controller by its ZeroTier address, not its IP, so nothing on the devices changes when the controller moves.
+
+What the tests showed about devices:
+
+- Devices already on a network kept passing traffic with no loss while no controller was running at all (measured for about two minutes at a time), and through both kinds of failover. A device restarted during that time rejoined from its cached settings.
+- What stops while no controller is running is control: joining, authorising, revoking and changing settings. Those worked again as soon as the other node was promoted, including for a device that had never joined before.
+- Longer outages were not tested. Do not assume devices carry on indefinitely without a controller.
+
+## What you need
+
+On both machines:
+
+- Linux with systemd, ZeroTier installed from the package, and the same ZeroTier version.
+- WireTier installed and working, at the same version, each with its own local MySQL (migrated) and the scheduler running (`* * * * * php artisan schedule:run`).
+- **The same `APP_KEY`** in `.env`. Setup refuses to continue if they differ, because the stored controller tokens could not be decrypted on the other node.
+- SSH from each node to the other (port 22 by default), and clocks kept in step with NTP.
+- `sudo`, `runuser` and the PHP CLI, which a normal install already has.
+
+## Setting it up
+
+The High Availability page walks through these steps and shows each command ready to copy, with your paths and addresses filled in. It ticks each step off as it detects it is done.
+
+**1. On the machine that is the controller today (A), as root:**
+
+```bash
+sudo bash /var/www/wiretier/bin/wiretier-node install --peer ADDRESS-OF-B
+```
+
+This makes A the primary. It prints a **standby sign-in** for A; store it. You need it to sign in to A while A is on standby.
+
+**2. In WireTier on A**, open **High Availability**. Enter the address B should use to reach A over SSH and click **Generate command**.
+
+**3. On B, as root**, paste the command. It looks like:
+
+```bash
+sudo bash /var/www/wiretier/bin/wiretier-node pair PAIRING-STRING
+```
+
+This makes B the standby, stops ZeroTier on it, and prints B's own standby sign-in. Store that too.
+
+**4. Back on A**, click **Check other node**. Within a minute or two the page shows a copy delivered.
+
+The other node's address is set by these root commands, not from the web page, on purpose: whoever sets it decides where the controller's private identity is copied. To change it later, run `sudo wiretier-node set-peer NEW-ADDRESS` as root.
+
+## Load balancer
+
+Point the load balancer's health check at `/up` on each node. Users reach whichever node answers `200`.
+
+- Only the web app goes through the load balancer. ZeroTier traffic does not.
+- Reach a standby directly (its own host name or IP), since the load balancer will not route to it.
+- Behind a load balancer the app must be told to trust it, or rate limits and audit-log addresses will all show the balancer's IP. Set `trustProxies` in `bootstrap/app.php` for your balancer.
+
+## Planned switchover
+
+Use this for maintenance, and as the regular drill. Nothing is lost.
+
+1. On the primary: **High Availability > Switch to standby**. It stops ZeroTier, sends a final copy, and takes the node out of service.
+2. On the other node (sign in with its standby sign-in): **Promote to primary**.
+3. Sign in with your normal account and check a network's member list.
+
+Between the two steps no controller is running: nobody can join, be authorised or change anything.
+
+## Emergency failover
+
+The primary has failed.
+
+1. Make sure it is really down: powered off, or ZeroTier stopped on it. If you cannot be sure, power it off.
+2. On the standby, check the age of the last copy on the High Availability page. Changes made on the primary after that time are lost.
+3. Click **Promote to primary**. If the standby cannot reach the old primary it asks you to confirm that it is not running.
+
+**WireTier cannot tell a dead primary from one it merely cannot reach.** That is why it asks. If you promote while the old primary is still running, two copies of the controller are live until they can see each other again.
+
+## After a reboot
+
+ZeroTier does not start at boot. The scheduler starts it on the primary at the next full minute, so after the primary reboots the controller is back roughly a minute after the machine is. Devices already connected are unaffected in the meantime.
+
+Only one failover operation runs at a time on a node. A step-down or promotion waits for a copy already under way (up to `WIRETIER_NODE_LOCK_WAIT` seconds, default 90), and the scheduled copy and role check skip a run while a role change is in progress.
+
+## Bringing the old primary back
+
+When the old primary returns and can reach the new one, it sees that the other node was promoted more recently, stops ZeroTier, and switches itself to standby. The page shows a notice saying it stepped down. It then receives copies like any standby.
+
+If it comes back while still cut off from the new primary, it does not know it was replaced and will start ZeroTier. Keep it powered off, or disconnected, until the link between the nodes is restored.
+
+## What is copied
+
+From ZeroTier's working directory (`/var/lib/zerotier-one`): `identity.secret`, `identity.public`, `authtoken.secret`, `controller.d`, `networks.d`, `moons.d`, `local.conf` and `planet`, where they exist.
+
+From MySQL: every table except sessions, cache and queues.
+
+Not copied: `.env`, the application code, and Redis. After a failover users sign in again.
+
+## Security notes
+
+- WireTier never runs as root. Root work goes through `/usr/local/sbin/wiretier-node`, which the web user may run only with a fixed list of commands (see `/etc/sudoers.d/wiretier-node`).
+- The nodes talk only over SSH, as a dedicated `wiretier-sync` account whose key is limited to one command. Each node pins the other's SSH host key.
+- **The standby holds a full copy of every secret**, including the controller identity. Protect it exactly as you protect the primary.
+- The standby sign-in is a single account with no two-factor step. It can promote the node, so treat its password like a root password. `sudo -u www-data php artisan node:init --reset-operator` issues a new one.
+- Promoting and stepping down both ask for the signed-in user's password and are recorded in the audit log (`node.promoted`, `node.demoted`, `node.fenced`).
+- Back up `identity.secret` somewhere offline as well. If both nodes are lost, it is the one file that cannot be recreated.
+
+## Commands
+
+| Command | Run as | Purpose |
+|---|---|---|
+| `wiretier-node install --peer HOST` | root | Make this machine the primary |
+| `wiretier-node pair STRING` | root | Make this machine the standby |
+| `wiretier-node set-peer HOST [PORT]` | root | Change the other node's address |
+| `wiretier-node status` | root | ZeroTier state and the age of the copy held |
+| `php artisan node:replicate --dump` | web user | Send a copy now, with a fresh database dump |
+| `php artisan node:watch` | web user | Run the once-a-minute role check now |
+| `php artisan node:init --reset-operator` | web user | New password for the standby sign-in |
+
+## Troubleshooting
+
+- **"The node helper is not responding"**: run `sudo -u www-data sudo -n /usr/local/sbin/wiretier-node status`. If it asks for a password, `/etc/sudoers.d/wiretier-node` is missing or names a different web user; run the install command again.
+- **"Other node unreachable"**: from this node, as root, `ssh -i /etc/wiretier/id_ed25519 -o UserKnownHostsFile=/etc/wiretier/known_hosts wiretier-sync@OTHER status`. A host key error means the other machine was rebuilt; run `wiretier-node set-peer` to record it afresh.
+- **No copies arriving**: check the scheduler is running on the primary, then run `php artisan node:replicate --dump` there and read the message.
+- **Promotion says there is no database dump yet**: the first dump goes out within five minutes of setup, or at once with `php artisan node:replicate --dump` on the primary.
+- **A promotion needs undoing by hand**: the ZeroTier files it replaced are kept in `/var/lib/wiretier-node/replaced-*.tgz`.
