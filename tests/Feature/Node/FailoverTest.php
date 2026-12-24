@@ -50,7 +50,7 @@ function useNode(array $state = []): NodeState
  */
 function fakeHelper(array $replies): void
 {
-    $replies += ['status' => ['zerotier_active' => false, 'zerotier_enabled' => false, 'peer_host' => '10.0.0.2', 'peer_port' => 22, 'snapshot_at' => null]];
+    $replies += ['status' => ['helper_version' => NodeHelper::VERSION, 'zerotier_active' => false, 'zerotier_enabled' => false, 'peer_host' => '10.0.0.2', 'peer_port' => 22, 'snapshot_at' => null]];
 
     Process::fake(collect($replies)->mapWithKeys(fn ($reply, $command) => [
         // Symfony quotes each argument: 'sudo' '-n' '/path/wiretier-node' 'status'
@@ -586,7 +586,7 @@ test('the pairing command carries this node\'s address and public keys and no se
     $command = app(NodeManager::class)->pairingCommand('10.0.0.1', 2222);
     $blob = base64_decode(last(explode(' ', $command)));
 
-    expect($command)->toStartWith('sudo bash '.base_path('bin/wiretier-node').' pair ');
+    expect($command)->toStartWith('sudo bash '.NodeHelper::appPath('bin/wiretier-node').' pair ');
     expect($blob)->toContain("HOST=10.0.0.1\n", "PORT=2222\n", "PUBKEY=ssh-ed25519 AAAASYNCKEY\n", "HOSTKEY=ssh-ed25519 AAAAHOSTKEY\n", 'KEYCHECK='.NodeManager::keyCheck());
     expect($blob)->not->toContain(config('app.key'));
 });
@@ -930,4 +930,88 @@ test('a dump leaves no temporary files behind, whether it works or fails', funct
     }
 
     expect(File::files(dirname($path)))->toBe([]);
+});
+
+// ─── Release-based deploys (Laravel Forge zero downtime and similar) ─────
+
+/** Run $callback as if the app were deployed in $site/releases/$release. */
+function asRelease(string $release, bool $currentLink, Closure $callback): void
+{
+    $site = sys_get_temp_dir().'/wiretier-site-'.bin2hex(random_bytes(6));
+    $base = base_path();
+
+    mkdir($site.'/releases/'.$release, 0700, true);
+    touch($site.'/releases/'.$release.'/artisan');
+
+    if ($currentLink) {
+        symlink($site.'/releases/'.$release, $site.'/current');
+    }
+
+    try {
+        app()->setBasePath($site.'/releases/'.$release);
+        $callback($site);
+    } finally {
+        app()->setBasePath($base);
+        @unlink($site.'/current');
+        @unlink($site.'/releases/'.$release.'/artisan');
+        @rmdir($site.'/releases/'.$release);
+        @rmdir($site.'/releases');
+        @rmdir($site);
+    }
+}
+
+test('commands point at the "current" link when the app runs from a release folder', function () {
+    asRelease('86671238', true, function (string $site) {
+        expect(NodeHelper::appPath())->toBe($site.'/current');
+        expect(NodeHelper::appPath('bin/wiretier-node'))->toBe($site.'/current/bin/wiretier-node');
+        expect(NodeHelper::appPath('artisan'))->not->toContain('releases');
+    });
+});
+
+test('commands use the app folder itself when there is no "current" link', function () {
+    asRelease('86671238', false, function (string $site) {
+        expect(NodeHelper::appPath('artisan'))->toBe($site.'/releases/86671238/artisan');
+    });
+
+    expect(NodeHelper::appPath('artisan'))->toBe(base_path('artisan'));
+});
+
+test('the pairing command for the other machine goes through "current", not a release folder', function () {
+    useNode(['role' => 'primary', 'generation' => 1]);
+    fakeHelper(['pair-info' => ['host_key' => 'ssh-ed25519 AAAAHOSTKEY', 'sync_pubkey' => 'ssh-ed25519 AAAASYNCKEY']]);
+
+    asRelease('86671238', true, function (string $site) {
+        expect(app(NodeManager::class)->pairingCommand('10.0.0.1', 22))
+            ->toStartWith('sudo bash '.$site.'/current/bin/wiretier-node pair ');
+    });
+});
+
+test('the standby sign-in database is kept under storage, which survives a deploy', function () {
+    $defaults = require base_path('config/database.php');
+
+    expect($defaults['connections']['standby']['database'])->toBe(storage_path('app/node/standby.sqlite'));
+    expect((require base_path('config/wiretier.php'))['node']['standby_database'])->toBe(storage_path('app/node/standby.sqlite'));
+});
+
+test('the app and the root helper agree on the helper version', function () {
+    preg_match('/^readonly VERSION=(\d+)$/m', file_get_contents(base_path('bin/wiretier-node')), $match);
+
+    expect((int) ($match[1] ?? 0))->toBe(NodeHelper::VERSION);
+});
+
+test('an out of date root helper is flagged with the command that refreshes it', function () {
+    useNode(['role' => 'primary', 'generation' => 1]);
+    fakeHelper(['status' => ['helper_version' => NodeHelper::VERSION - 1, 'zerotier_active' => true, 'zerotier_enabled' => false, 'peer_host' => '10.0.0.2', 'peer_port' => 22, 'snapshot_at' => null]]);
+
+    Livewire::actingAs(systemAdmin())->test('pages::node')
+        ->assertSee('The root helper on this machine is out of date')
+        ->assertSee('sudo bash '.NodeHelper::appPath('bin/wiretier-node').' update');
+});
+
+test('an up to date root helper is not flagged', function () {
+    useNode(['role' => 'primary', 'generation' => 1]);
+    fakeHelper([]);
+
+    Livewire::actingAs(systemAdmin())->test('pages::node')
+        ->assertDontSee('The root helper on this machine is out of date');
 });

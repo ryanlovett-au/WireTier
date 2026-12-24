@@ -115,7 +115,7 @@ return [
         'helper' => env('WIRETIER_NODE_HELPER', '/usr/local/sbin/wiretier-node'),
         'dump_minutes' => (int) env('WIRETIER_NODE_DUMP_MINUTES', 5),
         'stale_minutes' => (int) env('WIRETIER_NODE_STALE_MINUTES', 10),
-        'standby_database' => env('WIRETIER_STANDBY_DATABASE', database_path('standby.sqlite')),
+        'standby_database' => env('WIRETIER_STANDBY_DATABASE', storage_path('app/node/standby.sqlite')),
         // Seconds a promotion or step-down waits for a copy already under way.
         'lock_wait' => (int) env('WIRETIER_NODE_LOCK_WAIT', 90),
         'mysqldump' => env('WIRETIER_MYSQLDUMP', 'mysqldump'),

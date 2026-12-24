@@ -102,6 +102,13 @@ class NodeInit extends Command
         $path = (string) config('database.connections.standby.database');
 
         if (! is_file($path)) {
+            // Kept under storage, which release-based deploys share between
+            // releases. A file inside the release would vanish at the next
+            // deploy, taking the standby sign-in with it.
+            if (! is_dir(dirname($path))) {
+                mkdir(dirname($path), 0700, true);
+            }
+
             touch($path);
             chmod($path, 0600);
         }

@@ -2,6 +2,7 @@
 
 use App\Services\Node\FinalCopyFailedException;
 use App\Services\Node\NodeException;
+use App\Services\Node\NodeHelper;
 use App\Services\Node\NodeManager;
 use App\Services\Node\NodeState;
 use App\Services\Node\PeerUnreachableException;
@@ -307,8 +308,9 @@ new #[Title('High Availability')] class extends Component
     $showSetup = $state->isStandalone() || ($state->isPrimary() && ! $copied);
 
     // Exact commands for this install, ready to paste.
-    $script = base_path('bin/wiretier-node');
-    $artisan = 'sudo -u '.$this->webUser.' php '.base_path('artisan');
+    $script = NodeHelper::appPath('bin/wiretier-node');
+    $artisan = 'sudo -u '.$this->webUser.' php '.NodeHelper::appPath('artisan');
+    $helperOutdated = NodeHelper::outdated($local);
     $peerPort = $helperReady ? (int) ($local['peer_port'] ?? 22) : 22;
     $sshTest = 'sudo ssh -i /etc/wiretier/id_ed25519 -o UserKnownHostsFile=/etc/wiretier/known_hosts'.($peerPort !== 22 ? ' -p '.$peerPort : '').' wiretier-sync@'.$peerHost.' status';
 @endphp
@@ -338,6 +340,16 @@ new #[Title('High Availability')] class extends Component
         </flux:callout>
     @endif
 
+    @if ($helperOutdated)
+        <flux:callout icon="arrow-path" variant="warning" class="mb-6">
+            <flux:callout.heading>The root helper on this machine is out of date</flux:callout.heading>
+            <flux:callout.text>
+                WireTier was upgraded and its root helper was not. Run this in a terminal on this machine. It keeps the role, the other node's address and the keys as they are.
+            </flux:callout.text>
+            <div class="mt-3"><x-command :value="'sudo bash '.$script.' update'" /></div>
+        </flux:callout>
+    @endif
+
     {{-- ─── Setup guide ────────────────────────────────────────── --}}
     @if ($showSetup)
         <flux:card class="mb-6">
@@ -358,7 +370,7 @@ new #[Title('High Availability')] class extends Component
                         <li>WireTier installed at the same version, with its own MySQL database migrated and the scheduler running.</li>
                         <li>The same <code class="text-xs">APP_KEY</code> as this machine. Run this here, and put the same line in the other machine's <code class="text-xs">.env</code>:</li>
                     </ul>
-                    <x-command :value="'sudo grep ^APP_KEY= '.base_path('.env')" />
+                    <x-command :value="'sudo grep ^APP_KEY= '.NodeHelper::appPath('.env')" />
                     <ul class="list-disc ps-5 space-y-1 text-zinc-600 dark:text-zinc-300">
                         <li>SSH open between the two machines, in both directions.</li>
                     </ul>
@@ -580,6 +592,10 @@ new #[Title('High Availability')] class extends Component
                         <x-command :value="$sshTest" />
                     </div>
                 @endif
+                <div>
+                    <flux:text class="mb-1">Refresh the root helper after a WireTier upgrade:</flux:text>
+                    <x-command :value="'sudo bash '.$script.' update'" />
+                </div>
                 <div>
                     <flux:text class="mb-1">Issue a new password for this machine's standby sign-in (shown once):</flux:text>
                     <x-command :value="$artisan.' node:init --reset-operator'" />

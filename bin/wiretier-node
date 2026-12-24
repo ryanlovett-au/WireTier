@@ -11,6 +11,7 @@
 #   install [--peer HOST] [--peer-port N] [--web-user USER] [--app-dir DIR]
 #   pair PAIRING-STRING          set this machine up as the standby
 #   set-peer HOST [PORT]         change the other node's address
+#   update                       refresh this helper after a WireTier upgrade
 #
 # Run by WireTier through sudo (see /etc/sudoers.d/wiretier-node):
 #   status | peer-status | pair-info | push | activate | deactivate
@@ -28,7 +29,7 @@ umask 077
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export LC_ALL=C
 
-readonly VERSION=1
+readonly VERSION=2
 readonly ETC=/etc/wiretier
 readonly CONF="$ETC/node.conf"
 readonly INSTALLED=/usr/local/sbin/wiretier-node
@@ -411,10 +412,11 @@ write_conf() {
     mv -f "$CONF.new" "$CONF"
 }
 
-# Shared by "install" (primary) and "pair" (standby). Expects APP_DIR,
-# WEB_USER, PEER_HOST and PEER_PORT to be set; safe to run again.
+# Shared by "install" (primary), "pair" (standby) and "update" (role left
+# as it is). Expects APP_DIR, WEB_USER, PEER_HOST and PEER_PORT to be set;
+# safe to run again.
 install_node() {
-    local role=$1 key_check=${2:-} self tool group sudoers_tmp init_args
+    local role=$1 key_check=${2:-} self tool sudoers_tmp init_args
 
     for tool in systemctl ssh ssh-keygen tar php sudo visudo useradd runuser getent; do
         command -v "$tool" > /dev/null || die "required command not found: $tool"
@@ -434,7 +436,10 @@ install_node() {
     # refuses if this machine already has the other role, or (for a standby)
     # if its APP_KEY differs from the primary's. Pasting the standby's
     # command on a live primary therefore changes nothing at all.
-    init_args=(node:init "--role=$role")
+    init_args=(node:init)
+    if [[ -n "$role" ]]; then
+        init_args+=("--role=$role")
+    fi
     if [[ -n "$key_check" ]]; then
         init_args+=("--key-check=$key_check")
     fi
@@ -446,7 +451,10 @@ install_node() {
 
     self=$(readlink -f "${BASH_SOURCE[0]}")
     if [[ "$self" != "$INSTALLED" ]]; then
-        install -m 750 -o root -g root "$self" "$INSTALLED"
+        # Put in place in one step, so a command WireTier starts at the same
+        # moment never runs a half-written script.
+        install -m 750 -o root -g root "$self" "$INSTALLED.new"
+        mv -f "$INSTALLED.new" "$INSTALLED"
     fi
 
     # The account the other node connects as. It can do one thing: run this
@@ -475,8 +483,8 @@ install_node() {
     install -m 440 -o root -g root "$sudoers_tmp" "$SUDOERS"
     rm -f "$sudoers_tmp"
 
-    group=$(id -gn "$WEB_USER")
-    install -d -m 700 -o "$WEB_USER" -g "$group" "$APP_DIR/storage/app/node"
+    # Created as the web user, so root never follows a path inside the app.
+    runuser -u "$WEB_USER" -- install -d -m 700 "$APP_DIR/storage/app/node"
 
     runuser -u "$WEB_USER" -- php "$APP_DIR/artisan" "${init_args[@]}" \
         || die "WireTier could not initialise this node (see the message above)"
@@ -490,10 +498,32 @@ install_node() {
     fi
 }
 
+# The lasting path of a WireTier folder. With release-based deploys (Laravel
+# Forge zero downtime, Envoyer, Deployer) the code is in releases/N and
+# "current" points at the live release. A release folder is deleted a few
+# deploys later, so what is recorded must be the path through "current".
+stable_app_dir() {
+    local real parent link
+    real=$(readlink -f "$1") || return 1
+    parent=$(dirname "$real")
+    link="$(dirname "$parent")/current"
+    if [[ "$(basename "$parent")" == releases && -L "$link" && -f "$link/artisan" ]]; then
+        printf '%s\n' "$link"
+    else
+        printf '%s\n' "$real"
+    fi
+}
+
 default_app_dir() {
     local self
     self=$(readlink -f "${BASH_SOURCE[0]}")
-    dirname "$(dirname "$self")"
+    stable_app_dir "$(dirname "$(dirname "$self")")"
+}
+
+# The account WireTier runs as: whoever owns its storage folder (followed
+# through the link that release-based deploys put there).
+storage_owner() {
+    stat -L -c %U "$APP_DIR/storage"
 }
 
 cmd_install() {
@@ -509,7 +539,7 @@ cmd_install() {
             --peer) PEER_HOST=${2:?--peer needs a host}; shift 2 ;;
             --peer-port) PEER_PORT=${2:?--peer-port needs a number}; shift 2 ;;
             --web-user) WEB_USER=${2:?--web-user needs a user}; shift 2 ;;
-            --app-dir) APP_DIR=${2:?--app-dir needs a directory}; shift 2 ;;
+            --app-dir) APP_DIR=$(stable_app_dir "${2:?--app-dir needs a directory}") || die "no such directory: $2"; shift 2 ;;
             *) die "unknown option: $1" ;;
         esac
     done
@@ -519,7 +549,7 @@ cmd_install() {
     fi
     valid_port "$PEER_PORT" || die "invalid port: $PEER_PORT"
     [[ -d "$APP_DIR/storage" ]] || die "$APP_DIR is not a WireTier installation (use --app-dir)"
-    WEB_USER=${WEB_USER:-$(stat -c %U "$APP_DIR/storage")}
+    WEB_USER=${WEB_USER:-$(storage_owner)}
 
     install_node primary
 
@@ -558,7 +588,7 @@ cmd_pair() {
 
     APP_DIR=$(default_app_dir)
     [[ -d "$APP_DIR/storage" ]] || die "$APP_DIR is not a WireTier installation"
-    WEB_USER=$(stat -c %U "$APP_DIR/storage")
+    WEB_USER=$(storage_owner)
     PEER_HOST=$host
     PEER_PORT=$port
 
@@ -590,6 +620,27 @@ cmd_set_peer() {
     printf 'The other node is now %s (port %s).\n' "$PEER_HOST" "$PEER_PORT"
 }
 
+# After a WireTier upgrade: install this copy of the helper and record where
+# WireTier lives now. The role, the other node's address and the keys are
+# left as they are.
+cmd_update() {
+    require_root
+    load_conf
+
+    local self
+    self=$(readlink -f "${BASH_SOURCE[0]}")
+    if [[ "$self" == "$INSTALLED" ]]; then
+        die "run the copy inside WireTier's folder: sudo bash /path/to/wiretier/bin/wiretier-node update"
+    fi
+
+    APP_DIR=$(default_app_dir)
+    [[ -d "$APP_DIR/storage" ]] || die "$APP_DIR is not a WireTier installation"
+
+    install_node ""
+
+    printf '\nThe helper is up to date. WireTier folder: %s\n' "$APP_DIR"
+}
+
 main() {
     local command=${1:-}
     shift || true
@@ -598,6 +649,7 @@ main() {
         install) cmd_install "$@" ;;
         pair) cmd_pair "$@" ;;
         set-peer) cmd_set_peer "$@" ;;
+        update) cmd_update ;;
         status) cmd_status ;;
         peer-status) cmd_peer_status ;;
         pair-info) cmd_pair_info ;;
@@ -607,7 +659,7 @@ main() {
         zt-start) cmd_zt_start ;;
         zt-stop) cmd_zt_stop ;;
         remote) cmd_remote "$@" ;;
-        *) die "usage: wiretier-node install|pair|set-peer|status|peer-status|pair-info|push|activate|deactivate|zt-start|zt-stop" ;;
+        *) die "usage: wiretier-node install|pair|set-peer|update|status|peer-status|pair-info|push|activate|deactivate|zt-start|zt-stop" ;;
     esac
 }
 

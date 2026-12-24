@@ -48,7 +48,7 @@ return [
         // (see App\Providers\NodeServiceProvider).
         'standby' => [
             'driver' => 'sqlite',
-            'database' => env('WIRETIER_STANDBY_DATABASE', database_path('standby.sqlite')),
+            'database' => env('WIRETIER_STANDBY_DATABASE', storage_path('app/node/standby.sqlite')),
             'prefix' => '',
             'foreign_key_constraints' => true,
             'busy_timeout' => null,

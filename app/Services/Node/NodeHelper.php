@@ -13,11 +13,40 @@ use InvalidArgumentException;
  */
 class NodeHelper
 {
+    /** Must match VERSION in bin/wiretier-node. Raise both when the helper changes. */
+    public const VERSION = 2;
+
     private const COMMANDS = ['status', 'peer-status', 'pair-info', 'push', 'activate', 'deactivate', 'zt-start', 'zt-stop'];
 
     public function installed(): bool
     {
         return is_file((string) config('wiretier.node.helper'));
+    }
+
+    /**
+     * Where WireTier lives on this machine, as a path that outlasts a deploy.
+     * Release-based deploys (Laravel Forge zero downtime, Envoyer, Deployer)
+     * run the code from releases/N behind a "current" link, and PHP reports
+     * the release folder, which is deleted a few deploys later. Commands
+     * shown to an administrator must go through "current" instead.
+     */
+    public static function appPath(string $path = ''): string
+    {
+        $base = base_path();
+        $releases = dirname($base);
+        $current = dirname($releases).DIRECTORY_SEPARATOR.'current';
+
+        if (basename($releases) === 'releases' && is_link($current) && is_file($current.DIRECTORY_SEPARATOR.'artisan')) {
+            $base = $current;
+        }
+
+        return $path === '' ? $base : $base.DIRECTORY_SEPARATOR.ltrim($path, DIRECTORY_SEPARATOR);
+    }
+
+    /** Whether the root copy of the helper is older than the one this release ships. */
+    public static function outdated(?array $status): bool
+    {
+        return is_array($status) && ! isset($status['error']) && (int) ($status['helper_version'] ?? 0) < self::VERSION;
     }
 
     /**

@@ -63,7 +63,24 @@ This makes B the standby, stops ZeroTier on it, and prints B's own standby sign-
 
 **4. Back on A**, click **Check other node**. Within a minute or two the page shows a copy delivered.
 
+The pairing command is written with this machine's folder. If WireTier is in a different folder on B, change the path before running it.
+
 The other node's address is set by these root commands, not from the web page, on purpose: whoever sets it decides where the controller's private identity is copied. To change it later, run `sudo wiretier-node set-peer NEW-ADDRESS` as root.
+
+## Zero-downtime deploys and upgrades
+
+With release-based deploys (Laravel Forge zero downtime, Envoyer, Deployer) the code runs from `releases/N` behind a `current` link, and old releases are deleted. WireTier allows for that:
+
+- Every command the page shows goes through `current`, never a release folder, and the root helper records the `current` path.
+- The role, the copy inbox and the standby sign-in database all live under `storage/app/node`, which those deploys share between releases.
+
+The root helper at `/usr/local/sbin/wiretier-node` is a copy, so a deploy does not update it. When a new release ships a newer helper, the High Availability page says so and shows the command. On each node, as root:
+
+```bash
+sudo bash /path/to/wiretier/current/bin/wiretier-node update
+```
+
+It installs the new helper and records where WireTier lives. The role, the other node's address and the keys stay as they are, and ZeroTier is not touched.
 
 ## Load balancer
 
@@ -129,6 +146,7 @@ Not copied: `.env`, the application code, and Redis. After a failover users sign
 | `wiretier-node install --peer HOST` | root | Make this machine the primary |
 | `wiretier-node pair STRING` | root | Make this machine the standby |
 | `wiretier-node set-peer HOST [PORT]` | root | Change the other node's address |
+| `bin/wiretier-node update` (from WireTier's folder) | root | Refresh the root helper after an upgrade |
 | `wiretier-node status` | root | ZeroTier state and the age of the copy held |
 | `php artisan node:replicate --dump` | web user | Send a copy now, with a fresh database dump |
 | `php artisan node:watch` | web user | Run the once-a-minute role check now |

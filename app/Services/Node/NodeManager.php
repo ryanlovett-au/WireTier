@@ -447,7 +447,7 @@ class NodeManager
             'KEYCHECK='.self::keyCheck(),
         ])."\n");
 
-        return 'sudo bash '.base_path('bin/wiretier-node').' pair '.$blob;
+        return 'sudo bash '.NodeHelper::appPath('bin/wiretier-node').' pair '.$blob;
     }
 
     /** A fingerprint of APP_KEY: equal on both nodes only if the keys are equal. */
