@@ -106,6 +106,7 @@ new #[Title('Audit Log')] class extends Component
             'network' => 'Networks',
             'member' => 'Members',
             'node' => 'High Availability',
+            'audit' => 'Audit Log',
         ];
     }
 

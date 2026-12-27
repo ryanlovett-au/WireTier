@@ -24,7 +24,7 @@ class NodeState
     public const STANDBY = 'standby';
 
     /** Fields the other node is shown when it asks for this node's status. */
-    private const PUBLIC_FIELDS = ['role', 'name', 'generation', 'promoted_at', 'scheduler_at', 'signin_alert_at', 'signin_alert_count', 'signin_alert_ip'];
+    private const PUBLIC_FIELDS = ['role', 'name', 'generation', 'promoted_at', 'scheduler_at', 'signin_alert_at', 'signin_alert_count', 'signin_alert_ip', 'alert_emails'];
 
     /** The scheduler runs every minute; silence for longer than this (seconds) means it has stopped. */
     private const SCHEDULER_SILENCE = 300;
@@ -109,9 +109,9 @@ class NodeState
 
     /**
      * Note a wrong sign-in attempt on this standby. Enough of them raise an
-     * alert, at most once an hour, which the primary picks up with its next
-     * check and emails to the system admins: a standby has no user accounts
-     * to look their addresses up in.
+     * alert, at most once an hour. The next minute's check emails it to the
+     * system admins (FailoverAlerts), so a slow mail server can't hold up
+     * the sign-in page.
      */
     public function recordFailedSignIn(?string $ip): void
     {

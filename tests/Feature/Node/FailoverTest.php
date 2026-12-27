@@ -1872,46 +1872,34 @@ test('wrong attempts on a primary raise no standby alert', function () {
     expect($node->refresh()->get('signin_failures'))->toBeNull();
 });
 
-test('the primary emails system admins about a standby alert once, and audits it', function () {
+test('the primary audits a standby alert once and leaves the email to the standby', function () {
     Mail::fake();
-    $admin = systemAdmin();
-    $node = useNode(['role' => 'primary', 'name' => 'syd01', 'generation' => 1, 'promoted_at' => now()->timestamp]);
-    $alert = 1798111300;
+    systemAdmin();
+    useNode(['role' => 'primary', 'name' => 'syd01', 'generation' => 1, 'promoted_at' => now()->timestamp]);
+    $reply = peerReply('standby');
+    $reply['node'] += ['signin_alert_at' => 1798111300, 'signin_alert_count' => 3, 'signin_alert_ip' => '203.0.113.9'];
     fakeHelper([
         'status' => ['helper_version' => NodeHelper::VERSION, 'zerotier_active' => true, 'peer_host' => '10.0.0.2', 'peer_port' => 22],
-        'peer-status' => function () use (&$alert) {
-            $reply = peerReply('standby');
-            $reply['node'] += ['signin_alert_at' => $alert, 'signin_alert_count' => 3, 'signin_alert_ip' => '203.0.113.9'];
-
-            return $reply;
-        },
+        'peer-status' => $reply,
     ]);
 
     app(NodeManager::class)->watch();
     app(NodeManager::class)->watch();
 
-    $sent = fn () => Mail::queued(StandbySignInFailures::class, fn ($mail) => $mail->hasTo($admin->email))->count();
-    expect($sent())->toBe(1);
     expect(AuditLog::where('action', 'node.standby_signin_failed')->sole()->details)
         ->toMatchArray(['node' => 'other', 'attempts' => 3, 'last_ip' => '203.0.113.9']);
-
-    $alert += 3600;
-    app(NodeManager::class)->watch();
-    expect($sent())->toBe(2);
+    Mail::assertNotQueued(StandbySignInFailures::class);
 });
 
-test('nonsense in the standby\'s report is dropped, and a mail failure never stops the role check', function () {
-    systemAdmin();
-    $node = useNode(['role' => 'primary', 'generation' => 1, 'promoted_at' => now()->timestamp]);
+test('nonsense in the standby\'s report is dropped', function () {
+    $node = useNode(['role' => 'primary', 'generation' => 1]);
     $reply = peerReply('standby');
-    $reply['node'] += ['signin_alert_at' => 1798111300, 'signin_alert_count' => 'many', 'signin_alert_ip' => '[x](https://evil.example)'];
-    fakeHelper(['status' => ['helper_version' => NodeHelper::VERSION, 'zerotier_active' => true, 'peer_host' => '10.0.0.2', 'peer_port' => 22], 'peer-status' => $reply]);
-    Mail::shouldReceive('to')->andThrow(new RuntimeException('mail is down'));
+    $reply['node'] += ['signin_alert_at' => 'x', 'signin_alert_count' => 'many', 'signin_alert_ip' => '[x](https://evil.example)', 'alert_emails' => 'nobody'];
+    fakeHelper(['peer-status' => $reply]);
 
-    expect(app(NodeManager::class)->watch())->toBe('Primary; ZeroTier is running.');
-    expect($node->refresh()->get('peer'))->toMatchArray(['signin_alert_count' => 0, 'signin_alert_ip' => null]);
-    expect($node->get('signin_alert_reported'))->toBeNull();
-    expect(AuditLog::where('action', 'node.standby_signin_failed')->exists())->toBeFalse();
+    app(NodeManager::class)->checkPeer();
+
+    expect($node->refresh()->get('peer'))->toMatchArray(['signin_alert_at' => null, 'signin_alert_count' => 0, 'signin_alert_ip' => null, 'alert_emails' => []]);
 });
 
 test('the sign-in alert email gives the facts, with the node name as inert text', function () {

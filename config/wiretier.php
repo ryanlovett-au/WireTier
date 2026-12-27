@@ -137,6 +137,18 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | Audit Log Retention
+    |--------------------------------------------------------------------------
+    |
+    | Months audit log entries are kept. Older ones are permanently deleted
+    | each night by "audit:prune", which records how many. Set to 0 to keep
+    | everything.
+    |
+    */
+    'audit_retention_months' => (int) env('WIRETIER_AUDIT_RETENTION_MONTHS', 24),
+
+    /*
+    |--------------------------------------------------------------------------
     | Last Team Member Grace Period
     |--------------------------------------------------------------------------
     |

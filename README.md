@@ -66,6 +66,7 @@ A ZeroTier **controller** manages the membership and configuration of networks. 
 - Searchable by user, action category, date range, and free text
 - Records failed sign-ins, password changes and resets, and two-factor changes (system admins only)
 - Team admins see their team's logs; system admins see all logs
+- Entries are kept for two years by default
 - Color-coded action badges by category (auth, team, network, member, controller)
 
 ### High Availability (Admin Only)
@@ -73,7 +74,7 @@ A ZeroTier **controller** manages the membership and configuration of networks. 
 - Run a second node on standby, with a copy of the controller refreshed every minute and the database every five
 - Switch over to the standby in one step, with the original node taking the role back if the standby can't take over
 - Promote the standby by hand if the primary has failed
-- Warnings when the standby isn't ready: copies stopped, scheduler not running, or a different ZeroTier version (also emailed to system admins)
+- Emails to system admins when failover stops being ready (copies stopped, standby unreachable, scheduler not running, different ZeroTier versions) or the primary goes down
 - `/up` health check for a load balancer: `200` on the primary, `503` on a standby
 
 ### Authentication & Security
@@ -200,6 +201,7 @@ Key `.env` options:
 | `MAIL_MAILER` | Mailer for invitations and notifications (e.g. `smtp`, `log`) |
 | `WIRETIER_CSP` | Content-Security-Policy mode: `enforce` (default), `report-only` or `off` |
 | `WIRETIER_INVITES_PER_HOUR` | Team invitations one account may send per hour (default `30`, `0` to disable) |
+| `WIRETIER_AUDIT_RETENTION_MONTHS` | Months audit log entries are kept (default `24`, `0` to keep them forever) |
 | `WIRETIER_NODE_DUMP_MINUTES` | How often a primary node sends its standby a database dump (default `5`) |
 
 Additional configuration (team roles, permissions, grace periods) is in `config/wiretier.php`.

@@ -89,6 +89,19 @@ Both nodes must run the same ZeroTier version, because the standby takes over th
 
 Upgrade ZeroTier on the standby first, then switch over and upgrade the other node.
 
+## Alerts
+
+Both nodes check for problems every minute and email every system admin (verified members of the admin team) about one that lasts five minutes. Another email follows once it has been gone for five minutes, or a reminder each day until then.
+
+| From | What it reports |
+|---|---|
+| The primary | The standby can't be reached or is not on standby, its scheduler has stopped, no copy delivered for ten minutes, or ZeroTier won't start on the primary |
+| The standby | The primary can't be reached, its ZeroTier is stopped, no copy received for ten minutes, or neither node is the primary |
+
+- The standby sends its own emails, so **its mail settings in `.env` must work**. It has no user accounts, so the primary shares the admins' addresses with it (up to ten).
+- A node can't report its own scheduler stopping, since the scheduler runs these checks. The other node notices.
+- If both servers, or their network, are down at once, nothing can send an email. An outside uptime check on `/up` covers that.
+
 ## The scheduler on both nodes
 
 The scheduler must run on **both** nodes, the standby included. A standby without one can still be promoted, but it would then send no copies and would not start ZeroTier after a reboot.
@@ -168,7 +181,7 @@ Not copied: `.env`, the application code, and Redis. After a failover users sign
 - **The standby holds a full copy of every secret**, including the controller identity. Protect it exactly as you protect the primary.
 - The standby sign-in is a single account that can promote the node, so treat its password like a root password. `sudo -u www-data php artisan node:init --reset-operator` issues a new one, and turns two-factor off.
 - Add two-factor to it with `sudo -u www-data php artisan node:two-factor`, on each machine: the two sign-ins are separate. It shows a code to scan and prints recovery codes. Without the app or a recovery code, `--reset-operator` gets you back in, so a lost phone can't stop an emergency promotion as long as you can reach the server's terminal.
-- After three wrong attempts within an hour on a standby (password or two-factor code), the primary emails every system admin and records it in the audit log, within about a minute and at most once an hour. It needs the primary to be running and able to reach the standby.
+- After three wrong attempts within an hour on a standby (password or two-factor code), the standby emails every system admin within about a minute, at most once an hour, whether or not the primary is up. The primary also records it in the main audit log.
 - Sign-ins and failed attempts on a standby are written to that machine's `storage/logs/laravel.log`, since its audit log is separate from the main one.
 - Promoting and stepping down both ask for the signed-in user's password and are recorded in the audit log (`node.promoted`, `node.demoted`, `node.fenced`).
 - Back up `identity.secret` somewhere offline as well. If both nodes are lost, it is the one file that cannot be recreated.

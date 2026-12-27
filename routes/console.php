@@ -21,6 +21,10 @@ Schedule::call(fn () => app(NodeState::class)->recordSchedulerRun())
 Schedule::command('zerotier:sync')->everyThirtySeconds()
     ->when(fn () => ! app(NodeState::class)->isStandby());
 
+// Not on a standby: its log is replaced by the primary's at promotion.
+Schedule::command('audit:prune')->dailyAt('03:15')->withoutOverlapping(60)
+    ->when(fn () => ! app(NodeState::class)->isStandby());
+
 // Failover (docs/failover.md). Neither runs on a standalone node.
 Schedule::command('node:watch')->everyMinute()->withoutOverlapping(5)
     ->when(fn () => ! app(NodeState::class)->isStandalone());

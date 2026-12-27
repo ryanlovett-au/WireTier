@@ -2,7 +2,6 @@
 
 namespace App\Services\Node;
 
-use App\Mail\StandbySignInFailures;
 use App\Mail\ZerotierVersionMismatch;
 use App\Models\AuditLog;
 use App\Models\TeamUser;
@@ -62,11 +61,11 @@ class NodeManager
     /**
      * Ask the other node what it is doing, and remember the answer.
      *
-     * @return array{reachable: bool, role: ?string, name: ?string, generation: int, promoted_at: ?int, zerotier_active: bool, zerotier_version: ?string, scheduler_at: ?int, helper_version: int, signin_alert_at: ?int, signin_alert_count: int, signin_alert_ip: ?string, checked_at: int, error: ?string}
+     * @return array{reachable: bool, role: ?string, name: ?string, generation: int, promoted_at: ?int, zerotier_active: bool, zerotier_version: ?string, scheduler_at: ?int, helper_version: int, signin_alert_at: ?int, signin_alert_count: int, signin_alert_ip: ?string, alert_emails: list<string>, checked_at: int, error: ?string}
      */
     public function checkPeer(): array
     {
-        $peer = ['reachable' => false, 'role' => null, 'name' => null, 'generation' => 0, 'promoted_at' => null, 'zerotier_active' => false, 'zerotier_version' => null, 'scheduler_at' => null, 'helper_version' => 0, 'signin_alert_at' => null, 'signin_alert_count' => 0, 'signin_alert_ip' => null, 'checked_at' => now()->timestamp, 'error' => null];
+        $peer = ['reachable' => false, 'role' => null, 'name' => null, 'generation' => 0, 'promoted_at' => null, 'zerotier_active' => false, 'zerotier_version' => null, 'scheduler_at' => null, 'helper_version' => 0, 'signin_alert_at' => null, 'signin_alert_count' => 0, 'signin_alert_ip' => null, 'alert_emails' => [], 'checked_at' => now()->timestamp, 'error' => null];
 
         try {
             $reply = $this->helper->run('peer-status', 30);
@@ -85,6 +84,7 @@ class NodeManager
                 'signin_alert_at' => is_numeric(data_get($reply, 'node.signin_alert_at')) ? (int) data_get($reply, 'node.signin_alert_at') : null,
                 'signin_alert_count' => is_numeric(data_get($reply, 'node.signin_alert_count')) ? (int) data_get($reply, 'node.signin_alert_count') : 0,
                 'signin_alert_ip' => filter_var(data_get($reply, 'node.signin_alert_ip'), FILTER_VALIDATE_IP) ?: null,
+                'alert_emails' => FailoverAlerts::usableAddresses(data_get($reply, 'node.alert_emails')),
             ]);
         } catch (NodeException $e) {
             $peer['error'] = $e->describe();
@@ -674,7 +674,7 @@ class NodeManager
         $peer = empty($local['peer_host']) ? null : $this->checkPeer();
 
         $this->compareZerotierVersions($local, $peer);
-        $this->reportStandbySignIns($peer);
+        $this->auditStandbySignIns($peer);
 
         if ($this->state->isStandby()) {
             if ($local['zerotier_active'] ?? false) {
@@ -765,38 +765,28 @@ class NodeManager
     }
 
     /**
-     * Tell the system admins about repeated wrong sign-in attempts on the
-     * standby. Its sign-in can promote it, and nobody normally uses it.
-     * Never fails the role check it runs inside.
+     * Note repeated wrong sign-in attempts on the standby in the main audit
+     * log. The standby emails the admins about them itself (FailoverAlerts);
+     * its own audit log is not one anybody reads.
      */
-    protected function reportStandbySignIns(?array $peer): void
+    protected function auditStandbySignIns(?array $peer): void
     {
-        try {
-            $alert = ($peer['reachable'] ?? false) && $peer['role'] === NodeState::STANDBY ? $peer['signin_alert_at'] : null;
+        $alert = ($peer['reachable'] ?? false) && $peer['role'] === NodeState::STANDBY ? $peer['signin_alert_at'] : null;
 
-            if ($alert === null || ! $this->state->isPrimary() || $this->state->get('signin_alert_reported') === $alert) {
-                return;
-            }
-
-            $name = (string) ($peer['name'] ?? 'The standby node');
-
-            Log::warning("{$peer['signin_alert_count']} wrong sign-in attempts on the standby.", ['ip' => $peer['signin_alert_ip']]);
-
-            foreach ($this->systemAdminEmails() as $email) {
-                Mail::to($email)->queue(new StandbySignInFailures($name, $peer['signin_alert_count'], $peer['signin_alert_ip'], $alert));
-            }
-
-            // Only now, so that a mail queue that is down means another try in
-            // a minute, not a lost alert or a new audit entry every time.
-            $this->state->put(['signin_alert_reported' => $alert]);
-            $this->audit('node.standby_signin_failed', ['node' => $name, 'attempts' => $peer['signin_alert_count'], 'last_ip' => $peer['signin_alert_ip']]);
-        } catch (Throwable $e) {
-            Log::error('Reporting sign-in attempts on the standby failed: '.$e->getMessage());
+        if ($alert === null || ! $this->state->isPrimary() || $this->state->get('signin_alert_reported') === $alert) {
+            return;
         }
+
+        $this->state->put(['signin_alert_reported' => $alert]);
+        $this->audit('node.standby_signin_failed', [
+            'node' => $peer['name'],
+            'attempts' => $peer['signin_alert_count'],
+            'last_ip' => $peer['signin_alert_ip'],
+        ]);
     }
 
     /** @return list<string> verified email addresses of everyone with a current membership of the admin team */
-    protected function systemAdminEmails(): array
+    public function systemAdminEmails(): array
     {
         $adminTeam = config('wiretier.admin_team');
 

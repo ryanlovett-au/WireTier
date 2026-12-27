@@ -10,7 +10,7 @@ use Illuminate\Mail\Mailables\Envelope;
 use Illuminate\Queue\SerializesModels;
 use Illuminate\Support\Carbon;
 
-/** Sent to the system admins by the primary after repeated wrong sign-in attempts on the standby. */
+/** Sent to the system admins by a standby after repeated wrong attempts to sign in to it. */
 class StandbySignInFailures extends Mailable
 {
     use Queueable, RendersPlainText, SerializesModels;
