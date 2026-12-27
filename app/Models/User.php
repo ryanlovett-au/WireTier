@@ -217,6 +217,24 @@ class User extends Authenticatable implements MustVerifyEmail
     protected ?string $isAdminMemoFor = null;
 
     /**
+     * The last account able to administer the system, or null if there are
+     * several. Its membership must not be removed: nobody could then manage
+     * controllers or failover without editing the database by hand.
+     */
+    public static function onlySystemAdminId(): ?string
+    {
+        $adminTeam = config('wiretier.admin_team');
+
+        if (empty($adminTeam)) {
+            return null;
+        }
+
+        $admins = TeamUser::where('team_id', $adminTeam)->active()->whereHas('user')->pluck('user_id')->unique();
+
+        return $admins->count() === 1 ? (string) $admins->first() : null;
+    }
+
+    /**
      * System admin: the admin team is selected AND the user still holds an
      * unexpired membership of it. Checking current_team alone would let a
      * removed or expired admin keep system-wide access indefinitely.

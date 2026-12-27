@@ -260,6 +260,12 @@ new #[Title('Team Settings')] class extends Component
             return;
         }
 
+        if ($this->isLastSystemAdmin($teamUser->user_id)) {
+            Flux::modal('change_expiry_modal')->close();
+
+            return;
+        }
+
         $teamUser->update(['expires' => $this->change_user_expiry]);
         AuditLog::record('team.expiry_changed', 'team', $this->current_team->id, ['user_id' => $this->change_user['user_id'] ?? null, 'new_expiry' => $this->change_user_expiry]);
 
@@ -403,14 +409,41 @@ new #[Title('Team Settings')] class extends Component
             return;
         }
 
+        if ($this->isLastSystemAdmin($this->remove_team_user)) {
+            Flux::modal('removeUserConfirm')->close();
+
+            return;
+        }
+
         TeamUser::where('user_id', $this->remove_team_user)->where('team_id', $this->current_team->id)->delete();
         AuditLog::record('team.member_removed', 'team', $this->current_team->id, ['user_id' => $this->remove_team_user]);
         Flux::modal('removeUserConfirm')->close();
         Flux::toast(variant: 'success', heading: 'Removed', text: 'The user has been removed from the team.');
     }
 
+    /**
+     * Whether removing this person from the team shown here would leave the
+     * system without an admin. Says so if it would.
+     */
+    protected function isLastSystemAdmin(string $userId): bool
+    {
+        if ($this->current_team->id !== config('wiretier.admin_team') || $userId !== User::onlySystemAdminId()) {
+            return false;
+        }
+
+        Flux::toast(variant: 'danger', heading: 'Not Allowed', text: 'This is the only system admin. Add another admin to this team first.');
+
+        return true;
+    }
+
     public function leaveTeam(): void
     {
+        if ($this->isLastSystemAdmin(auth()->user()->id)) {
+            Flux::modal('leaveTeamConfirm')->close();
+
+            return;
+        }
+
         TeamUser::where('user_id', auth()->user()->id)->where('team_id', $this->current_team->id)->delete();
         AuditLog::record('team.member_left', 'team', $this->current_team->id);
         Flux::modal('leaveTeamConfirm')->close();

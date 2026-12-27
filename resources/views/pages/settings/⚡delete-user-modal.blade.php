@@ -2,7 +2,9 @@
 
 use App\Concerns\PasswordValidationRules;
 use App\Livewire\Actions\Logout;
+use App\Models\User;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Validation\ValidationException;
 use Livewire\Component;
 
 new class extends Component {
@@ -18,6 +20,12 @@ new class extends Component {
         $this->validate([
             'password' => $this->currentPasswordRules(),
         ]);
+
+        if ((string) Auth::id() === User::onlySystemAdminId()) {
+            throw ValidationException::withMessages([
+                'password' => __('This is the only system admin account. Add another admin to the admin team before deleting it.'),
+            ]);
+        }
 
         tap(Auth::user(), $logout(...))->delete();
 

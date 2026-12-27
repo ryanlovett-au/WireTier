@@ -4,6 +4,7 @@ namespace App\Providers;
 
 use App\Actions\Fortify\CreateNewUser;
 use App\Actions\Fortify\ResetUserPassword;
+use App\Models\User;
 use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\RateLimiter;
@@ -60,7 +61,19 @@ class FortifyServiceProvider extends ServiceProvider
     private function configureRateLimiting(): void
     {
         RateLimiter::for('two-factor', function (Request $request) {
-            return Limit::perMinute(5)->by($request->session()->get('login.id'));
+            // Reaching this step takes the right password. Five guesses a
+            // minute alone would still allow thousands a day, enough to hit
+            // a six-digit code eventually, so longer periods are capped too.
+            // The key follows the password: changing it, the right response
+            // to someone else getting this far, also clears the block.
+            $id = $request->session()->get('login.id');
+            $key = $id ? $id.'|'.sha1((string) User::find($id)?->password) : 'ip:'.$request->ip();
+
+            return [
+                Limit::perMinute(5)->by('minute:'.$key),
+                Limit::perHour(20)->by('hour:'.$key),
+                Limit::perDay(50)->by('day:'.$key),
+            ];
         });
 
         RateLimiter::for('login', function (Request $request) {

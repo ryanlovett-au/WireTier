@@ -3,6 +3,7 @@
 use App\Models\AuditLog;
 use App\Models\ZerotierNetwork;
 use App\Models\ZerotierToken;
+use App\Rules\SafeControllerHost;
 use App\Services\ZerotierService;
 use Livewire\Attributes\Title;
 use Livewire\Component;
@@ -60,7 +61,7 @@ new #[Title('ZeroTier Controllers')] class extends Component
         $this->validate([
             'new_name' => 'required|string|max:255',
             'new_token' => 'required|string',
-            'new_host' => 'required|url:http,https',
+            'new_host' => ['required', 'url:http,https', new SafeControllerHost],
         ]);
 
         $token = new ZerotierToken;
@@ -164,7 +165,8 @@ new #[Title('ZeroTier Controllers')] class extends Component
 
         $this->validate([
             'edit_name' => 'required|string|max:255',
-            'edit_host' => 'required|url:http,https',
+            // An address already in use keeps working; only a new one is judged.
+            'edit_host' => ['required', 'url:http,https', ...($hostChanged ? [new SafeControllerHost] : [])],
             'edit_token' => [$hostChanged ? 'required' : 'nullable', 'string'],
         ], [
             'edit_token.required' => 'Enter the API token for the new host. The saved token is only used with the host it was entered for.',

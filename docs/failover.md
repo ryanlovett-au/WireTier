@@ -166,7 +166,10 @@ Not copied: `.env`, the application code, and Redis. After a failover users sign
 - WireTier never runs as root. Root work goes through `/usr/local/sbin/wiretier-node`, which the web user may run only with a fixed list of commands (see `/etc/sudoers.d/wiretier-node`).
 - The nodes talk only over SSH, as a dedicated `wiretier-sync` account whose key is limited to three requests: report status, receive a copy, and promote itself. A node refuses the last two while it runs ZeroTier, and refuses to promote while the other node does. Each node pins the other's SSH host key.
 - **The standby holds a full copy of every secret**, including the controller identity. Protect it exactly as you protect the primary.
-- The standby sign-in is a single account with no two-factor step. It can promote the node, so treat its password like a root password. `sudo -u www-data php artisan node:init --reset-operator` issues a new one.
+- The standby sign-in is a single account that can promote the node, so treat its password like a root password. `sudo -u www-data php artisan node:init --reset-operator` issues a new one, and turns two-factor off.
+- Add two-factor to it with `sudo -u www-data php artisan node:two-factor`, on each machine: the two sign-ins are separate. It shows a code to scan and prints recovery codes. Without the app or a recovery code, `--reset-operator` gets you back in, so a lost phone can't stop an emergency promotion as long as you can reach the server's terminal.
+- After three wrong attempts within an hour on a standby (password or two-factor code), the primary emails every system admin and records it in the audit log, within about a minute and at most once an hour. It needs the primary to be running and able to reach the standby.
+- Sign-ins and failed attempts on a standby are written to that machine's `storage/logs/laravel.log`, since its audit log is separate from the main one.
 - Promoting and stepping down both ask for the signed-in user's password and are recorded in the audit log (`node.promoted`, `node.demoted`, `node.fenced`).
 - Back up `identity.secret` somewhere offline as well. If both nodes are lost, it is the one file that cannot be recreated.
 
@@ -183,6 +186,7 @@ Not copied: `.env`, the application code, and Redis. After a failover users sign
 | `php artisan node:promote` | web user, on the standby | Make this node the primary (refuses if the other node can't be reached) |
 | `php artisan node:replicate --dump` | web user | Send a copy now, with a fresh database dump |
 | `php artisan node:watch` | web user | Run the once-a-minute role check now |
+| `php artisan node:two-factor` | web user | Add two-factor to the standby sign-in (`--disable` turns it off) |
 | `php artisan node:init --reset-operator` | web user | New password for the standby sign-in |
 
 ## Troubleshooting

@@ -64,6 +64,7 @@ A ZeroTier **controller** manages the membership and configuration of networks. 
 ### Audit Log
 - Records all write actions and significant reads across the application
 - Searchable by user, action category, date range, and free text
+- Records failed sign-ins, password changes and resets, and two-factor changes (system admins only)
 - Team admins see their team's logs; system admins see all logs
 - Color-coded action badges by category (auth, team, network, member, controller)
 

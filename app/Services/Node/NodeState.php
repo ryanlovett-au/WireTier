@@ -2,6 +2,7 @@
 
 namespace App\Services\Node;
 
+use Closure;
 use RuntimeException;
 
 /**
@@ -23,10 +24,13 @@ class NodeState
     public const STANDBY = 'standby';
 
     /** Fields the other node is shown when it asks for this node's status. */
-    private const PUBLIC_FIELDS = ['role', 'name', 'generation', 'promoted_at', 'scheduler_at'];
+    private const PUBLIC_FIELDS = ['role', 'name', 'generation', 'promoted_at', 'scheduler_at', 'signin_alert_at', 'signin_alert_count', 'signin_alert_ip'];
 
     /** The scheduler runs every minute; silence for longer than this (seconds) means it has stopped. */
     private const SCHEDULER_SILENCE = 300;
+
+    /** Wrong sign-in attempts within an hour that raise an alert. */
+    private const SIGNIN_ALERT_AFTER = 3;
 
     protected ?array $data = null;
 
@@ -104,13 +108,45 @@ class NodeState
     }
 
     /**
+     * Note a wrong sign-in attempt on this standby. Enough of them raise an
+     * alert, at most once an hour, which the primary picks up with its next
+     * check and emails to the system admins: a standby has no user accounts
+     * to look their addresses up in.
+     */
+    public function recordFailedSignIn(?string $ip): void
+    {
+        $this->put(function (array $data) use ($ip) {
+            $now = now()->timestamp;
+            $recent = array_filter($data['signin_failures'] ?? [], fn ($at) => $at > $now - 3600);
+            $recent = array_slice([...$recent, $now], -100);
+            $values = ['signin_failures' => $recent];
+
+            if (count($recent) >= self::SIGNIN_ALERT_AFTER && $now - (int) ($data['signin_alert_at'] ?? 0) >= 3600) {
+                $values += ['signin_alert_at' => $now, 'signin_alert_count' => count($recent), 'signin_alert_ip' => $ip];
+            }
+
+            return $values;
+        });
+    }
+
+    /** A correct sign-in starts the count again. An alert already raised still goes out. */
+    public function clearFailedSignIns(): void
+    {
+        if ($this->get('signin_failures')) {
+            $this->put(['signin_failures' => []]);
+        }
+    }
+
+    /**
      * Merge values into the state and write it out.
      *
      * The file is re-read and rewritten under a lock, so two writers (say a
      * status check and a role change finishing at the same moment) can't
      * overwrite each other: only the keys passed here are changed.
+     *
+     * @param  array|Closure(array): array  $values  The values, or a callback that works them out from the current state under the same lock.
      */
-    public function put(array $values): void
+    public function put(array|Closure $values): void
     {
         if (! is_dir($this->directory)) {
             mkdir($this->directory, 0700, true);
@@ -120,7 +156,8 @@ class NodeState
         flock($lock, LOCK_EX);
 
         try {
-            $data = array_replace($this->refresh()->all(), $values);
+            $data = $this->refresh()->all();
+            $data = array_replace($data, $values instanceof Closure ? $values($data) : $values);
 
             if (! in_array($data['role'] ?? null, [self::PRIMARY, self::STANDBY], true)) {
                 throw new RuntimeException('A node state needs a role of primary or standby.');

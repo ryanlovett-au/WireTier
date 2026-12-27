@@ -1,6 +1,7 @@
 <?php
 
 use App\Concerns\PasswordValidationRules;
+use App\Listeners\RecordAccountSecurityEvents;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Validation\ValidationException;
 use Laravel\Fortify\Actions\DisableTwoFactorAuthentication;
@@ -68,6 +69,8 @@ new #[Title('Security settings')] class extends Component {
         Auth::user()->update([
             'password' => $validated['password'],
         ]);
+
+        app(RecordAccountSecurityEvents::class)->record('auth.password_changed', Auth::user());
 
         $this->reset('current_password', 'password', 'password_confirmation');
 

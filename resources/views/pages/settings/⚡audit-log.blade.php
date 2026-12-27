@@ -105,6 +105,7 @@ new #[Title('Audit Log')] class extends Component
             'token' => 'Controllers',
             'network' => 'Networks',
             'member' => 'Members',
+            'node' => 'High Availability',
         ];
     }
 
@@ -140,6 +141,7 @@ new #[Title('Audit Log')] class extends Component
             'token' => 'red',
             'network' => 'green',
             'member' => 'orange',
+            'node' => 'amber',
             default => 'zinc',
         };
     }
@@ -188,7 +190,7 @@ new #[Title('Audit Log')] class extends Component
                                 {{ $log->created_at->format('d M Y H:i') }}
                             </flux:table.cell>
                             <flux:table.cell class="text-sm">
-                                {{ $log->user?->name ?? 'System' }}
+                                {{ $log->user?->name ?? (str_starts_with($log->action, 'auth.') ? 'Not signed in' : 'System') }}
                             </flux:table.cell>
                             <flux:table.cell>
                                 <flux:badge color="{{ self::actionBadgeColor($log->action) }}" size="sm">
@@ -202,7 +204,7 @@ new #[Title('Audit Log')] class extends Component
                                 @if ($log->details)
                                     @foreach ($log->details as $key => $value)
                                         <span class="text-zinc-400">{{ $key }}:</span>
-                                        {{ is_bool($value) ? ($value ? 'yes' : 'no') : Str::limit((string) $value, 30) }}{{ !$loop->last ? ', ' : '' }}
+                                        {{ is_bool($value) ? ($value ? 'yes' : 'no') : Str::limit(is_array($value) ? json_encode($value) : (string) $value, 30) }}{{ !$loop->last ? ', ' : '' }}
                                     @endforeach
                                 @else
                                     -

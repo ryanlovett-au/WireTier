@@ -1,6 +1,7 @@
 <?php
 
 use App\Http\Middleware\RestrictStandbyNode;
+use App\Mail\StandbySignInFailures;
 use App\Mail\ZerotierVersionMismatch;
 use App\Models\AuditLog;
 use App\Models\User;
@@ -1815,4 +1816,108 @@ test('the sign-in page offers no sign-up or password reset on a standby', functi
 
     useNode(['role' => 'standby']);
     $this->get('/login')->assertOk()->assertDontSee('Forgot your password?')->assertDontSee('Sign up');
+});
+
+// ─── Wrong sign-in attempts on the standby ───────────────────────────
+
+test('three wrong attempts within an hour on a standby raise an alert, at most once an hour', function () {
+    $node = useNode(['role' => 'standby']);
+    $attempt = fn () => $this->post('/login', ['email' => 'operator@standby.local', 'password' => 'wrong']);
+    $public = fn () => json_decode(File::get($node->path('status.json')), true);
+
+    $attempt();
+    $attempt();
+    expect($node->refresh()->get('signin_alert_at'))->toBeNull();
+
+    $attempt();
+    $first = $node->refresh()->get('signin_alert_at');
+    expect($first)->not->toBeNull();
+    expect($public())->toMatchArray(['signin_alert_at' => $first, 'signin_alert_count' => 3, 'signin_alert_ip' => '127.0.0.1']);
+    expect($public())->not->toHaveKey('signin_failures');
+
+    $this->travel(30)->minutes();
+    $attempt();
+    expect($node->refresh()->get('signin_alert_at'))->toBe($first);
+
+    $this->travel(31)->minutes();
+    $attempt();
+    $attempt();
+    expect($node->refresh()->get('signin_alert_at'))->toBeGreaterThan($first);
+});
+
+test('attempts spread out, or followed by a correct sign-in, raise no alert', function () {
+    $node = useNode(['role' => 'standby']);
+    User::factory()->create(['email' => 'operator@standby.local']);
+    $attempt = fn (string $password) => $this->post('/login', ['email' => 'operator@standby.local', 'password' => $password]);
+
+    foreach (range(1, 3) as $try) {
+        $attempt('wrong');
+        $this->travel(40)->minutes();
+    }
+    $attempt('password')->assertRedirect();
+    $this->post('/logout');
+    $attempt('wrong');
+    $attempt('wrong');
+
+    expect($node->refresh()->get('signin_alert_at'))->toBeNull();
+});
+
+test('wrong attempts on a primary raise no standby alert', function () {
+    $node = useNode(['role' => 'primary', 'generation' => 1]);
+
+    foreach (range(1, 4) as $try) {
+        $this->post('/login', ['email' => 'someone@example.com', 'password' => 'wrong']);
+    }
+
+    expect($node->refresh()->get('signin_failures'))->toBeNull();
+});
+
+test('the primary emails system admins about a standby alert once, and audits it', function () {
+    Mail::fake();
+    $admin = systemAdmin();
+    $node = useNode(['role' => 'primary', 'name' => 'syd01', 'generation' => 1, 'promoted_at' => now()->timestamp]);
+    $alert = 1798111300;
+    fakeHelper([
+        'status' => ['helper_version' => NodeHelper::VERSION, 'zerotier_active' => true, 'peer_host' => '10.0.0.2', 'peer_port' => 22],
+        'peer-status' => function () use (&$alert) {
+            $reply = peerReply('standby');
+            $reply['node'] += ['signin_alert_at' => $alert, 'signin_alert_count' => 3, 'signin_alert_ip' => '203.0.113.9'];
+
+            return $reply;
+        },
+    ]);
+
+    app(NodeManager::class)->watch();
+    app(NodeManager::class)->watch();
+
+    $sent = fn () => Mail::queued(StandbySignInFailures::class, fn ($mail) => $mail->hasTo($admin->email))->count();
+    expect($sent())->toBe(1);
+    expect(AuditLog::where('action', 'node.standby_signin_failed')->sole()->details)
+        ->toMatchArray(['node' => 'other', 'attempts' => 3, 'last_ip' => '203.0.113.9']);
+
+    $alert += 3600;
+    app(NodeManager::class)->watch();
+    expect($sent())->toBe(2);
+});
+
+test('nonsense in the standby\'s report is dropped, and a mail failure never stops the role check', function () {
+    systemAdmin();
+    $node = useNode(['role' => 'primary', 'generation' => 1, 'promoted_at' => now()->timestamp]);
+    $reply = peerReply('standby');
+    $reply['node'] += ['signin_alert_at' => 1798111300, 'signin_alert_count' => 'many', 'signin_alert_ip' => '[x](https://evil.example)'];
+    fakeHelper(['status' => ['helper_version' => NodeHelper::VERSION, 'zerotier_active' => true, 'peer_host' => '10.0.0.2', 'peer_port' => 22], 'peer-status' => $reply]);
+    Mail::shouldReceive('to')->andThrow(new RuntimeException('mail is down'));
+
+    expect(app(NodeManager::class)->watch())->toBe('Primary; ZeroTier is running.');
+    expect($node->refresh()->get('peer'))->toMatchArray(['signin_alert_count' => 0, 'signin_alert_ip' => null]);
+    expect($node->get('signin_alert_reported'))->toBeNull();
+    expect(AuditLog::where('action', 'node.standby_signin_failed')->exists())->toBeFalse();
+});
+
+test('the sign-in alert email gives the facts, with the node name as inert text', function () {
+    $mail = new StandbySignInFailures('[click](https://evil.example)', 3, '203.0.113.9', 1798111300);
+
+    $mail->assertSeeInHtml('3 wrong attempts');
+    $mail->assertSeeInHtml('203.0.113.9');
+    $mail->assertDontSeeInHtml('href="https://evil.example"', false);
 });

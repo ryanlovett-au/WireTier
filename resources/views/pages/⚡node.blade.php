@@ -1,5 +1,6 @@
 <?php
 
+use App\Models\User;
 use App\Services\Node\FinalCopyFailedException;
 use App\Services\Node\NodeException;
 use App\Services\Node\NodeHelper;
@@ -113,6 +114,16 @@ new #[Title('High Availability')] class extends Component
         $user = function_exists('posix_getpwuid') ? (posix_getpwuid(posix_geteuid())['name'] ?? null) : null;
 
         return is_string($user) && preg_match('/^[a-z_][a-z0-9_-]*$/i', $user) ? $user : 'www-data';
+    }
+
+    /** Whether this machine's standby sign-in asks for a second factor; null if there is no such account yet. */
+    #[Computed]
+    public function operatorTwoFactor(): ?bool
+    {
+        return rescue(
+            fn () => User::on('standby')->where('email', $this->state->get('operator_email'))->first()?->hasEnabledTwoFactorAuthentication(),
+            report: false,
+        );
     }
 
     /** "5 minutes ago" for a stored timestamp, or a dash. */
@@ -755,6 +766,18 @@ new #[Title('High Availability')] class extends Component
                     <flux:text class="mb-1">Issue a new password for this machine's standby sign-in (shown once):</flux:text>
                     <x-command :value="$artisan.' node:init --reset-operator'" />
                 </div>
+                @if (! $state->isStandalone())
+                    <div>
+                        <flux:text class="mb-1">
+                            @if ($this->operatorTwoFactor)
+                                Two-factor is on for this machine's standby sign-in. To replace it:
+                            @else
+                                Add two-factor to this machine's standby sign-in (recommended; it can promote the node):
+                            @endif
+                        </flux:text>
+                        <x-command :value="$artisan.' node:two-factor'" />
+                    </div>
+                @endif
                 <div>
                     <flux:text class="mb-1">Run the once-a-minute role check now:</flux:text>
                     <x-command :value="$artisan.' node:watch'" />
